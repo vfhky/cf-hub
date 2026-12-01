@@ -8,7 +8,7 @@
 
 **一个人运维多个 Cloudflare 账号，把 Zone 与 Workers 自定义域的增删改查收进一张统一视图。**
 
-- **零成本** - 单 Worker + D1 + KV，跑在 Cloudflare 免费档上
+- **单 Worker 部署** - 一个 Worker + D1 + KV 承载全部；PBKDF2 密钥派生的 CPU 开销需 Cloudflare 付费档（免费档 ~10 ms CPU 不够）
 - **一屏看全** - 所有账号的 Zone 与自定义域同页展示，不用在 4 个 Dashboard 之间来回切
 - **读缓存不打 API** - 页面只读 D1，列全部账号的 Zone 消耗 0 次 Cloudflare API
 - **写操作收口** - 二次确认 → CF 调用 → 变更 + 审计同一事务，模块碰不到 D1
