@@ -1,0 +1,317 @@
+/**
+ * 端到端冒烟（plan Task 15）：登录 → dashboard → 手动同步 → `sync_runs` 状态可见。
+ *
+ * 与模块测试的分工：模块测试逐个盯单条不变量（二次确认、C2、预算…），本文件只盯
+ * **整条链路是否真的通**——真 workerd、真 D1（`env.DB`，与 Worker 同 isolate）、
+ * 真会话 Cookie、真 `ctx.waitUntil()` 后台任务。CF 出口用 `vi.stubGlobal('fetch')`
+ * 替身：测试必须离线可跑（CI 无 CF 凭据），但替身之外的一切都是生产路径。
+ *
+ * 前置：本文件在 `default` project 下跑（无 secret），故 `beforeEach` 自己把 4 个
+ * **确定性假 secret** 注入 `env`（与 zone.test.ts 同法），并用 `hashPassword` 现算
+ * 密码 hash——登录走的是真实 PBKDF2 校验，不是"绕过登录直接塞 Cookie"。
+ *
+ * 核心断言：
+ * - 未登录访问受保护页 → 302 `/login`；正确凭据 → 302 + `__Host-` Cookie。
+ * - 带 Cookie 访问 `/zones` 与 `/worker-domains` → 200，且一次 CF 都不打（页面只读 D1）。
+ * - 手动同步 → 立即"已排队"，后台跑完在 `sync_runs` 落终态行（状态可见）、锁释放。
+ * - 整条链路的响应体都不含 Token 明文/密文/nonce/secret（A1）。
+ */
+import { describe, it, expect, beforeEach, afterEach, vi, inject } from 'vitest'
+import { SELF, env, applyD1Migrations } from 'cloudflare:test'
+import { exec, query } from '../src/db/client'
+import { generateSalt, hashPassword } from '../src/crypto/password'
+import { importKey, encryptToken } from '../src/crypto/token'
+import { setZoneSyncRuntime } from '../src/modules/zone/sync'
+import { setWorkerDomainSyncRuntime } from '../src/modules/workers-domain/sync'
+import type { TestMigration } from './global-setup'
+
+const migrations = inject('migrations')
+
+/** 假配置：全部是测试占位值，不是真实密钥。 */
+const USERNAME = 'admin'
+const PASSWORD = 'correct horse battery staple'
+const SECRETS: Record<string, string> = {
+  SESSION_SECRET: 'test-session-secret-32-bytes-long',
+  TOKEN_ENC_KEY: 'k'.repeat(32),
+  ADMIN_USERNAME: USERNAME,
+  ADMIN_PASSWORD_HASH: 'test-hash-placeholder',
+}
+
+/** Token 明文替身（非真实凭据）；断言它绝不出现在任何响应体里。 */
+const PLAINTEXT = 'cf-token-plaintext-canary-0123456789'
+
+/** 账号行 id（D1 主键、解密 AAD）与 cf_account_id（CF 路径段）——刻意不同。 */
+const ROW_ID = 'acct-row-smoke'
+const CF_ACCOUNT_ID = 'cf-acct-smoke'
+
+/** 已登录会话 Cookie（`name=value` 段）。 */
+let sessionCookie: string
+
+/** 整条链路里绝不能出现的敏感值。密文/nonce 在 beforeEach 里补上。 */
+const FORBIDDEN_IN_BODY: string[] = [PLAINTEXT, PASSWORD, ...Object.values(SECRETS)]
+
+interface SyncRunRow {
+  id: string
+  task: string
+  status: string
+  cursor: string | null
+  started_at: string | null
+  finished_at: string | null
+}
+
+/** 非锁行的 `sync_runs` 行（同步任务的审计行）。 */
+async function runRows(): Promise<SyncRunRow[]> {
+  return query<SyncRunRow>(
+    env.DB,
+    "SELECT id, task, status, cursor, started_at, finished_at FROM sync_runs WHERE id != 'lock:global'",
+  )
+}
+
+/** 全局锁行（`lock:global`）：非空 = 锁被持有。 */
+async function lockRows(): Promise<{ id: string }[]> {
+  return query<{ id: string }>(env.DB, "SELECT id FROM sync_runs WHERE id = 'lock:global'")
+}
+
+/**
+ * 轮询等待条件成立。
+ *
+ * 手动同步走 `ctx.waitUntil()`：响应先返回、任务在后台跑，故断言终态必须等。
+ * 超时即抛（不是静默通过），避免"后台根本没跑"被伪装成成功。
+ */
+async function waitFor<T>(
+  cond: () => Promise<T | null | undefined | false>,
+  timeoutMs = 5000,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const value = await cond()
+    if (value) return value
+    if (Date.now() > deadline) throw new Error('waitFor 超时：后台同步未到达预期终态')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+}
+
+/** 下一次 CF 响应的构造器；缺省返回空列表。 */
+let nextCfResponse: () => Response = () => jsonResponse({ success: true, result: [] })
+
+const fetchMock = vi.fn(async (_input: RequestInfo | URL) => nextCfResponse())
+
+function jsonResponse(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  })
+}
+
+beforeEach(async () => {
+  vi.restoreAllMocks()
+  fetchMock.mockClear()
+  vi.stubGlobal('fetch', fetchMock)
+
+  await applyD1Migrations(env.DB, migrations)
+  for (const table of ['zones', 'worker_domains', 'accounts', 'audit', 'sessions', 'sync_runs']) {
+    await exec(env.DB, `DELETE FROM ${table}`)
+  }
+  for (const [k, v] of Object.entries(SECRETS)) {
+    ;(env as unknown as Record<string, unknown>)[k] = v
+  }
+
+  const key = await importKey(SECRETS.TOKEN_ENC_KEY!)
+  // 同步任务的运行时（db/key）在正常请求里由 index.ts 注入；本文件也走 SELF.fetch，
+  // 但显式注入同一份，避免依赖"某个用例先跑过"的隐式状态。
+  setZoneSyncRuntime({ db: env.DB, key })
+  setWorkerDomainSyncRuntime({ db: env.DB, key })
+
+  const sealed = await encryptToken(key, ROW_ID, PLAINTEXT)
+  FORBIDDEN_IN_BODY.push(sealed.cipher, sealed.nonce)
+  await exec(
+    env.DB,
+    `INSERT INTO accounts (id, name, cf_account_id, token_cipher, nonce, scopes, scopes_probed_at)
+     VALUES (?, ?, ?, ?, ?, NULL, NULL)`,
+    ROW_ID,
+    'smoke',
+    CF_ACCOUNT_ID,
+    sealed.cipher,
+    sealed.nonce,
+  )
+
+  // 现算密码 hash 写进注入的 ADMIN_PASSWORD_HASH 绑定（env 是同一份对象）：
+  // 登录走真实 PBKDF2 校验，不是绕过。
+  ;(env as unknown as Record<string, unknown>).ADMIN_PASSWORD_HASH = await hashPassword(
+    PASSWORD,
+    generateSalt(),
+  )
+
+  // 清限流计数（KV 跨用例持久，不清会串扰）。
+  const kv = (env as unknown as Record<string, { list(): Promise<{ keys: { name: string }[] }>; delete(name: string): Promise<void> }>).RATE_LIMIT
+  for (const k of (await kv.list()).keys) await kv.delete(k.name)
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
+
+/** 按 IP 发登录请求（同源：变更请求必须带 Origin，spec §7.5）。 */
+function login(body: URLSearchParams, ip = '203.0.113.7'): Promise<Response> {
+  return SELF.fetch('https://cf-hub.test/login', {
+    method: 'POST',
+    redirect: 'manual',
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      'cf-connecting-ip': ip,
+      origin: 'https://cf-hub.test',
+    },
+    body: body.toString(),
+  })
+}
+
+/** 带会话 Cookie 的 GET。 */
+function get(path: string): Promise<Response> {
+  return SELF.fetch(`https://cf-hub.test${path}`, {
+    headers: { cookie: sessionCookie },
+    redirect: 'manual',
+  })
+}
+
+/** 带会话 + 同源 Origin 的 POST（手动同步表单无字段）。 */
+function post(path: string): Promise<Response> {
+  return SELF.fetch(`https://cf-hub.test${path}`, {
+    method: 'POST',
+    redirect: 'manual',
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      origin: 'https://cf-hub.test',
+      cookie: sessionCookie,
+    },
+    body: '',
+  })
+}
+
+/** 登录并把会话 Cookie 存进 `sessionCookie`（后续请求带它）。 */
+async function loginAndGetCookie(): Promise<Response> {
+  const res = await login(new URLSearchParams({ username: USERNAME, password: PASSWORD }))
+  sessionCookie = res.headers.get('set-cookie')!.split(';')[0]
+  return res
+}
+
+/** 从渲染出的页面里取同步表单的 action（真实用户路径：读页面，不 import 内部常量）。 */
+function syncAction(html: string): string {
+  const match = /<form method="post" action="([^"]*\/sync)">/.exec(html)
+  if (match === null) throw new Error('页面未渲染同步表单')
+  return match[1]!
+}
+
+/**
+ * 从渲染出的页面里取**最后一个**同步表单的 action。
+ *
+ * dashboard 模板把两个模块的区块拼在一页里（Zone 在前、Workers 自定义域在后），
+ * 故"最后一个 `/sync` 表单"就是 Workers 自定义域的同步按钮。读页面而不是 import
+ * 内部常量：走的是真实用户路径。
+ */
+function lastSyncAction(html: string): string {
+  const all = [...html.matchAll(/<form method="post" action="([^"]*\/sync)">/g)].map((m) => m[1]!)
+  const last = all[all.length - 1]
+  if (last === undefined) throw new Error('页面未渲染同步表单')
+  return last
+}
+
+/**
+ * 点一次手动同步并等后台任务落终态，返回该 `sync_runs` 行。
+ *
+ * 断言的是"立即返回 + 后台真跑完"：响应先拿到（含"已排队"），再轮询终态行。
+ */
+async function runOneSync(path: string, taskId: string): Promise<SyncRunRow> {
+  const res = await post(path)
+  expect(res.status, path).toBe(200)
+  expect(await res.text(), path).toContain('已排队')
+
+  return waitFor(async () => {
+    const rows = await runRows()
+    return rows.find((r) => r.task === taskId && (r.status === 'ok' || r.status === 'failed')) ?? null
+  })
+}
+
+describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可见', () => {
+  it('未登录访问受保护页 → 302 /login；正确凭据登录 → 302 + __Host- Cookie', async () => {
+    const anon = await SELF.fetch('https://cf-hub.test/zones', { redirect: 'manual' })
+    expect(anon.status).toBe(302)
+    expect(anon.headers.get('location')).toBe('/login')
+
+    const res = await loginAndGetCookie()
+    expect(res.status).toBe(302)
+    const setCookie = res.headers.get('set-cookie')!
+    expect(setCookie).toContain('__Host-')
+    expect(setCookie).toContain('HttpOnly')
+    expect(setCookie).toContain('Secure')
+    expect(setCookie).toContain('SameSite=Strict')
+
+    // 会话真落库（不是只在 Cookie 里）。
+    const sessions = await query<{ jti: string; sub: string }>(env.DB, 'SELECT jti, sub FROM sessions')
+    expect(sessions).toHaveLength(1)
+    expect(sessions[0]!.sub).toBe(USERNAME)
+  })
+
+  it('带会话访问两个模块页面 → 200 且一次 CF 都不打（页面只读 D1）', async () => {
+    await loginAndGetCookie()
+
+    for (const path of ['/zones', '/worker-domains']) {
+      const page = await get(path)
+      expect(page.status, path).toBe(200)
+      const body = await page.text()
+      expect(body, path).toContain('<table')
+      for (const needle of FORBIDDEN_IN_BODY) {
+        expect(body.includes(needle), `${path} body 不得包含 ${needle}`).toBe(false)
+      }
+    }
+    // 页面永不实时打 CF API（spec §10）。
+    expect(fetchMock).toHaveBeenCalledTimes(0)
+  })
+
+  it('手动同步 → 立即"已排队"，后台跑完 sync_runs 落 ok 终态、锁释放、状态可见', async () => {
+    nextCfResponse = () => jsonResponse({ success: true, result: [] })
+    await loginAndGetCookie()
+
+    // 从页面里读同步表单的 action（真实用户路径），而不是硬编码路径。
+    // 两个模块的区块同在一页：第一个 `/sync` 表单是 Zone，最后一个是本模块。
+    const zonePage = await (await get('/zones')).text()
+    const domainPage = await (await get('/worker-domains')).text()
+
+    // 先点 Zone 同步并等它落终态：全局锁是**全局**的，两个任务串行，故不并发点。
+    const zoneRun = await runOneSync(syncAction(zonePage), 'syncZones')
+    expect(zoneRun.status).toBe('ok')
+    expect(zoneRun.started_at).not.toBeNull()
+    expect(zoneRun.finished_at).not.toBeNull()
+    expect(await lockRows()).toHaveLength(0)
+
+    // 再点自定义域同步。
+    const domainRun = await runOneSync(lastSyncAction(domainPage), 'syncWorkerDomains')
+    expect(domainRun.status).toBe('ok')
+    expect(await lockRows()).toHaveLength(0)
+
+    // `sync_runs` 状态对页面可见：两个任务各一行、都是 ok（不是 running/partial）。
+    const all = await runRows()
+    expect(all.map((r) => r.task).sort()).toEqual(['syncWorkerDomains', 'syncZones'])
+    expect(all.every((r) => r.status === 'ok')).toBe(true)
+  }, 20_000)
+
+  it('后台同步失败 → sync_runs 落 failed（状态可见，不是静默）', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new Error('cf unreachable')
+      }),
+    )
+    await loginAndGetCookie()
+
+    const res = await post('/zones/sync')
+    expect(await res.text()).toContain('已排队')
+
+    const row = await waitFor(async () => {
+      const rows = await runRows()
+      return rows.find((r) => r.status === 'failed') ?? null
+    })
+    expect(row.task).toBe('syncZones')
+    expect(await lockRows()).toHaveLength(0)
+  })
+})

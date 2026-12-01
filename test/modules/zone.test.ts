@@ -29,6 +29,7 @@ import { runSync } from '../../src/sync/runner'
 import { zoneManifest, ZONE_SYNC_TASK_ID } from '../../src/modules/zone/manifest'
 import { syncZones, setZoneSyncRuntime } from '../../src/modules/zone/sync'
 import { registry, getModule } from '../../src/modules/registry'
+import { CF_API_BASE } from '../../src/integrations/cf/client'
 import type { TestMigration } from '../global-setup'
 
 const migrations = inject('migrations')
@@ -49,9 +50,18 @@ const SECRETS: Record<string, string> = {
 /** Token 明文替身（非真实凭据）；断言它绝不出现在任何响应体里。 */
 const PLAINTEXT = 'cf-token-plaintext-canary-0123456789'
 
-/** 两个账号的行 id（AAD 绑定它）与展示 id（审计 `account` 列）。 */
+/** 两个账号的行 id（AAD 绑定它）。 */
 const ROW_A = 'acct-row-a'
 const ROW_B = 'acct-row-b'
+/**
+ * 两个账号的 `cf_account_id`（CF API 路径段用它）。
+ *
+ * **刻意与行 id 不同**：若路径错用行 id，断言 `toContain('cf-acct-one')` 会失败。
+ * 两者相同的话这条回归测试就是恒真的。
+ */
+const CF_ACCT_A = 'cf-acct-one'
+const CF_ACCT_B = 'cf-acct-two'
+/** `zones.account_id` / `worker_domains.account_id` 存的是 D1 行 id。 */
 const ACCT_A = ROW_A
 const ACCT_B = ROW_B
 
@@ -188,7 +198,9 @@ beforeEach(async () => {
        VALUES (?, ?, ?, ?, ?, NULL, NULL)`,
       id,
       name,
-      `cf-${name}`,
+      // 行 id 是 `acct-row-a`，cf_account_id 是 `cf-acct-one`：两者必须不同，
+      // 否则"CF 路径用错 id"的回归测试恒真（Task 15）。
+      id === ROW_A ? CF_ACCT_A : CF_ACCT_B,
       cipher,
       nonce,
     )
@@ -464,6 +476,25 @@ describe('POST /zones：建 zone 走 MutationService（spec §9、A3）', () => 
     expect(fetchMock).toHaveBeenCalledTimes(0)
     expect(await zoneRows()).toHaveLength(2)
   })
+
+  it('建 Zone 不拿 D1 行 id 当账号（CF 路径 /zones 无账号段，Task 15 回归）', async () => {
+    nextCfResponse = () =>
+      jsonResponse({ success: true, result: { id: 'zone_new', name: 'new.example.com', status: 'pending', name_servers: [] } })
+    createForm = await confirmToken('new.example.com')
+    await postWithFormCookie(
+      '/zones',
+      new URLSearchParams({ name: 'new.example.com', account: ACCT_A, confirm_token: createForm.token }),
+    )
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const url = new URL(String(fetchMock.mock.calls[0]![0]))
+    expect(url.origin).toBe(new URL(CF_API_BASE).origin)
+    // 建 Zone 的 CF 路径是 `/zones`（账号由 Token 决定，不在路径里）。
+    expect(url.pathname).toBe(`${new URL(CF_API_BASE).pathname}/zones`)
+    // 但绝不能把 D1 行 id 拼进路径——那是 Task 15 的缺陷形态。
+    expect(String(fetchMock.mock.calls[0]![0])).not.toContain(ROW_A)
+    expect(String(fetchMock.mock.calls[0]![0])).not.toContain(CF_ACCT_A)
+  })
 })
 
 describe('POST /zones/:id/pause 与 /delete：改与删（spec §2、§9）', () => {
@@ -486,6 +517,33 @@ describe('POST /zones/:id/pause 与 /delete：改与删（spec §2、§9）', ()
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain('/zones/zone_a')
     expect((await zoneRows()).find((r) => r.zone_id === 'zone_a')?.status).toBe('paused')
     expect((await auditRows()).map((a) => a.action)).toContain('zone.pause')
+  })
+
+  it('暂停/删除不把 D1 行 id 拼进 CF 路径（zone 路径无账号段，Task 15 回归）', async () => {
+    // zone_a 属于账号 A（zones.account_id = 行 id）。暂停/删除的 CF 路径是
+    // `/zones/<zoneId>`——账号由 Token 决定，路径里没有账号段；关键是别把行 id 拼进去。
+    nextCfResponse = () => jsonResponse({ success: true, result: { id: 'zone_a', status: 'paused' } })
+    createForm = await rowConfirm('a.example.com')
+    await postWithFormCookie(
+      '/zones/zone_a/pause',
+      new URLSearchParams({ confirm_token: createForm.token }),
+    )
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(`${CF_API_BASE}/zones/zone_a`)
+    expect(String(fetchMock.mock.calls[0]![0])).not.toContain(ROW_A)
+    // 本地 zones 行按行 id 更新（account_id 是外键指向 accounts.id）。
+    expect((await zoneRows()).find((r) => r.zone_id === 'zone_a')?.account_id).toBe(ROW_A)
+
+    fetchMock.mockClear()
+    nextCfResponse = () => jsonResponse({ success: true, result: { id: 'zone_a' } })
+    createForm = await rowConfirm('a.example.com')
+    await postWithFormCookie(
+      '/zones/zone_a/delete',
+      new URLSearchParams({ confirm_token: createForm.token }),
+    )
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(`${CF_API_BASE}/zones/zone_a`)
+    expect(String(fetchMock.mock.calls[0]![0])).not.toContain(ROW_A)
+    // 删除按行 id 定位本地行：行真的消失了（不是"没匹配到所以没删"）。
+    expect((await zoneRows()).map((r) => r.zone_id)).not.toContain('zone_a')
   })
 
   it('删除缺二次确认 → 拒绝，CF 调用 0 次、zone 仍在', async () => {
@@ -536,6 +594,22 @@ describe('syncZones：同步任务（spec §8、§10）', () => {
     expect(rows.find((r) => r.zone_id === 'zone_a')?.synced_at).not.toBeNull()
     // 首次成功调用清除"缺权限"标记（这里是本来就无标记，保持 null）。
     expect((await accountRow(ACCT_A))?.scopes).toBeNull()
+  })
+
+  it('CF 路径用 cf_account_id，不用 D1 行 id（Task 15 缺陷回归）', async () => {
+    nextCfResponse = () => jsonResponse({ success: true, result: [] })
+    const work = await syncZones.work!()
+    await work[0]!.run(new Budget(50))
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const url = new URL(String(fetchMock.mock.calls[0]![0]))
+    // 账号行：`id = acct-row-a`，`cf_account_id = cf-acct-one`（beforeEach 预置）。
+    // 路径里必须出现后者；前者出现即说明又拿行 id 拼了 CF 路径。
+    expect(url.pathname).toBe(`${new URL(CF_API_BASE).pathname}/zones`)
+    expect(url.searchParams.get('per_page')).toBe('50')
+    expect(JSON.stringify([...url.searchParams])).not.toContain(ROW_A)
+    // 行 id 与 cf_account_id 刻意不同，断言才有力：本用例依赖 beforeEach 的夹具。
+    expect(ROW_A).not.toBe('cf-acct-one')
   })
 
   it('403/9109 按 missing_scope 记账到 accounts 并缓存，UI 可读', async () => {

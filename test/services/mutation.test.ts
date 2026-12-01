@@ -10,12 +10,12 @@
  *   都没有。
  * - 审计不记 Token 明文 / Cookie / 密码 / 二次确认 token 原文。
  *
- * D1 用 `createMemoryDb()`（`src/db/client.ts` 的测试接缝）：它有真事务语义
- * （`batch` 中途失败则整体回滚），故"CF 成功但 D1 失败"测的是**行为**而非 mock
- * 调用次数。生产路径是 `env.DB`（Miniflare 真 D1）。
+ * D1 用 `createMemoryDb()`（`test/helpers/memory-db.ts` 的测试接缝）：它有真事务
+ * 语义（`batch` 中途失败则整体回滚），故"CF 成功但 D1 失败"测的是**行为**而非
+ * mock 调用次数。生产路径是 `env.DB`（Miniflare 真 D1）。
  */
 import { describe, it, expect, beforeEach, vi } from 'vitest'
-import { createMemoryDb, type MemoryDb } from '../../src/db/client'
+import { createMemoryDb, type MemoryDb } from '../helpers/memory-db'
 import { exec, query } from '../../src/db/client'
 import {
   runMutation,

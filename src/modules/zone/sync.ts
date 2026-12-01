@@ -33,7 +33,10 @@ export const ZONE_SYNC_TASK_ID = 'syncZones'
 
 /** 账号行里本任务要读的列。 */
 interface AccountRow {
+  /** D1 行 id：工作项 key、取密文与解密 AAD 用它。 */
   id: string
+  /** `accounts.cf_account_id`：CF API 路径里的账号段用它（不是行 id）。 */
+  cf_account_id: string
 }
 
 /** 一次 CF 列表调用最多取多少条（CF 单页上限 50；够用且省预算）。 */
@@ -43,13 +46,18 @@ const ZONES_PER_PAGE = 50
 async function syncAccountZones(
   db: D1Database,
   key: CryptoKey,
-  account: { rowId: string; accountId: string },
+  account: { rowId: string; cfAccountId: string },
   now: string,
   budget: Budget,
 ): Promise<void> {
   // 一次 CF 列表调用 = 一个 subrequest（C1：显式扣减）。
   budget.consume(1)
-  const res = await cfRequest(db, key, account, `/zones?per_page=${ZONES_PER_PAGE}`)
+  const res = await cfRequest(
+    db,
+    key,
+    { rowId: account.rowId, accountId: account.cfAccountId },
+    `/zones?per_page=${ZONES_PER_PAGE}`,
+  )
 
   if (isCfFailure(res)) {
     const err = await cfErrorFromResponse(res)
@@ -60,7 +68,7 @@ async function syncAccountZones(
       await writeAudit(db, {
         ts: now,
         jti: null,
-        account: account.accountId,
+        account: account.cfAccountId,
         action: 'zone.sync_missing_scope',
         target: null,
         result: 'failed',
@@ -76,6 +84,7 @@ async function syncAccountZones(
   const zones = parseZones(await res.text())
   for (const zone of zones) {
     // upsert：主键 (account_id, zone_id)。页面只读这张表，故每次同步覆盖为最新。
+    // `zones.account_id` 是**外键指向 accounts.id**，故存行 id（不是 cf_account_id）。
     await exec(
       db,
       `INSERT INTO zones (account_id, zone_id, name, status, ns_delegation, assigned_ns,
@@ -88,7 +97,7 @@ async function syncAccountZones(
          assigned_ns = excluded.assigned_ns,
          expires_at = excluded.expires_at,
          synced_at = excluded.synced_at`,
-      account.accountId,
+      account.rowId,
       zone.id,
       zone.name,
       zone.status,
@@ -115,16 +124,20 @@ export const syncZones: SyncTaskDef = {
     const runtime = zoneSyncRuntime
     if (runtime === undefined) return []
     const { db, key } = runtime
-    const accounts = await query<AccountRow>(db, 'SELECT id FROM accounts')
+    const accounts = await query<AccountRow>(db, 'SELECT id, cf_account_id FROM accounts')
     // 每个账号一个工作项；时间在该账号真正执行时取，与它的同步时间一致。
     // `budget` 由 runner 传入，工作项内 `consume(1)`（C1）。
+    //
+    // **两种 id 不混用**：工作项 `key` 与 `rowId` 是 D1 行 id（取密文 + 解密 AAD），
+    // `cfAccountId` 是 `accounts.cf_account_id`——CF API 路径里的账号段用它。
+    // 用行 id 拼路径会让每个 CF 调用都打到不存在的账号（Task 15 修复的缺陷）。
     return accounts.map((row) => ({
       key: row.id,
       run: (budget) =>
         syncAccountZones(
           db,
           key,
-          { rowId: row.id, accountId: row.id },
+          { rowId: row.id, cfAccountId: row.cf_account_id },
           new Date().toISOString(),
           budget,
         ),

@@ -1,20 +1,22 @@
 /**
- * CF 集成客户端（spec §7.2、§8；plan Task 11）。
+ * CF 集成客户端（spec §7.2、§8；plan Task 11、Task 15）。
  *
  * 核心不变量（A1 的落点）：
  * - Token 明文只存在于 `cfRequest` 发 `fetch` 的那一瞬间：用后内存即弃、不缓存到
  *   模块层、不写日志、不进错误链、不回显。断言的是**行为**：fetch 收到的
- *   Authorization 恰为明文；抛出的错误（含 cause 链）不含明文；console 无输出；
+ *   Authorization 是明文；抛出的错误（含 cause 链）不含明文；console 无输出；
  *   同一账号连发两次各解密一次（无跨调用缓存）。
+ * - **两种账号 id 不混用**：D1 行 id（`rowId`）只用于取密文与解密 AAD；`accountId`
+ *   （`accounts.cf_account_id`）只用于审计。路径由调用方拼，本模块原样透传。
  * - 解密失败**不降级、不跳过**：抛 `DecryptError`、一次网络请求都不发、记一条
  *   `token.decrypt_failed` 审计（可能是密钥轮换或篡改，spec §7.2）。
  * - `classifyError`：403/9109 → `missing_scope`；429 → `rate_limited`；其余 `other`。
  *
- * D1 用 `createMemoryDb()`（真 SQL 语义）：审计断言读的是真表，不是 mock 调用次数。
- * fetch 用 `vi.stubGlobal` 替换：测试完全离线，不打真 CF。
+ * D1 用 `createMemoryDb()`（`test/helpers/memory-db.ts` 的真 SQL 语义）：审计断言
+ * 读的是真表，不是 mock 调用次数。fetch 用 `vi.stubGlobal` 替换：完全离线，不打真 CF。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { createMemoryDb, type MemoryDb } from '../../src/db/client'
+import { createMemoryDb, type MemoryDb } from '../helpers/memory-db'
 import { exec, query } from '../../src/db/client'
 import { importKey, encryptToken, DecryptError } from '../../src/crypto/token'
 import { cfRequest, CF_API_BASE, type CfRequestInit } from '../../src/integrations/cf/client'

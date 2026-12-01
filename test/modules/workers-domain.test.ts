@@ -30,6 +30,7 @@ import { runSync } from '../../src/sync/runner'
 import { workersDomainManifest, WORKER_DOMAIN_SYNC_TASK_ID } from '../../src/modules/workers-domain/manifest'
 import { syncWorkerDomains, setWorkerDomainSyncRuntime } from '../../src/modules/workers-domain/sync'
 import { registry, getModule } from '../../src/modules/registry'
+import { CF_API_BASE } from '../../src/integrations/cf/client'
 import type { TestMigration } from '../global-setup'
 
 const migrations = inject('migrations')
@@ -50,9 +51,18 @@ const SECRETS: Record<string, string> = {
 /** Token 明文替身（非真实凭据）；断言它绝不出现在任何响应体里。 */
 const PLAINTEXT = 'cf-token-plaintext-canary-0123456789'
 
-/** 两个账号的行 id（AAD 绑定它）与展示 id（审计 `account` 列）。 */
+/** 两个账号的行 id（AAD 绑定它）。 */
 const ROW_A = 'acct-row-a'
 const ROW_B = 'acct-row-b'
+/**
+ * 两个账号的 `cf_account_id`（CF API 路径段用它）。
+ *
+ * **刻意与行 id 不同**：若路径错用行 id，断言会失败；两者相同的话这条回归测试
+ * 就是恒真的（Task 15）。
+ */
+const CF_ACCT_A = 'cf-acct-one'
+const CF_ACCT_B = 'cf-acct-two'
+/** `zones.account_id` / `worker_domains.account_id` 存的是 D1 行 id。 */
 const ACCT_A = ROW_A
 const ACCT_B = ROW_B
 
@@ -186,7 +196,9 @@ beforeEach(async () => {
        VALUES (?, ?, ?, ?, ?, NULL, NULL)`,
       id,
       name,
-      `cf-${name}`,
+      // 行 id 是 `acct-row-a`，cf_account_id 是 `cf-acct-one`：两者必须不同，
+      // 否则"CF 路径用错 id"的回归测试恒真（Task 15）。
+      id === ROW_A ? CF_ACCT_A : CF_ACCT_B,
       cipher,
       nonce,
     )
@@ -492,6 +504,28 @@ describe('POST /worker-domains：增自定义域走 MutationService（spec §9�
     expect(fetchMock).toHaveBeenCalledTimes(0)
     expect(await domainRows()).toHaveLength(2)
   })
+
+  it('增自定义域的 CF 路径用 cf_account_id，不用 D1 行 id（Task 15 缺陷回归）', async () => {
+    nextCfResponse = () => jsonResponse({ success: true, result: { id: 'd1', name: 'new.example.com' } })
+    createForm = await confirmToken()
+    await postWithFormCookie(
+      '/worker-domains',
+      new URLSearchParams({
+        domain: 'new.example.com',
+        worker_name: 'worker-new',
+        zone: 'a.example.com',
+        account: ACCT_A,
+        confirm_token: createForm.token,
+      }),
+    )
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const url = new URL(String(fetchMock.mock.calls[0]![0]))
+    expect(url.origin).toBe(new URL(CF_API_BASE).origin)
+    // 表单里传的是行 id（ACCT_A），CF 路径要的是 cf_account_id（CF_ACCT_A）。
+    expect(url.pathname).toBe(`${new URL(CF_API_BASE).pathname}/accounts/${CF_ACCT_A}/workers/domains`)
+    expect(String(fetchMock.mock.calls[0]![0])).not.toContain(ROW_A)
+  })
 })
 
 describe('POST /worker-domains/:id/delete：删自定义域（spec §9）', () => {
@@ -512,6 +546,20 @@ describe('POST /worker-domains/:id/delete：删自定义域（spec §9）', () =
     expect(res.status).toBe(200)
     expect((await domainRows()).map((r) => r.domain)).not.toContain('wd-a.example.com')
     expect((await auditRows()).map((a) => a.action)).toContain('worker_domain.delete')
+  })
+
+  it('删自定义域的 CF 路径用 cf_account_id（域行只存 D1 行 id，Task 15 回归）', async () => {
+    nextCfResponse = () => jsonResponse({ success: true, result: { id: 'wd-a.example.com' } })
+    createForm = await rowConfirm('wd-a.example.com')
+    await postWithFormCookie(
+      '/worker-domains/wd-a.example.com/delete',
+      new URLSearchParams({ confirm_token: createForm.token }),
+    )
+    const url = new URL(String(fetchMock.mock.calls[0]![0]))
+    expect(url.pathname).toBe(
+      `${new URL(CF_API_BASE).pathname}/accounts/${CF_ACCT_A}/workers/domains/wd-a.example.com`,
+    )
+    expect(String(fetchMock.mock.calls[0]![0])).not.toContain(ROW_A)
   })
 
   it('未登录写操作 → 302 /login，CF 调用 0 次', async () => {
@@ -542,6 +590,21 @@ describe('syncWorkerDomains：同步任务（spec §8、§10）', () => {
     const rows = await domainRows()
     expect(rows.find((r) => r.domain === 'wd-a.example.com')?.synced_at).not.toBe(syncedAtA)
     expect((await accountRow(ACCT_A))?.scopes).toBeNull()
+  })
+
+  it('CF 路径用 cf_account_id，不用 D1 行 id（Task 15 缺陷回归）', async () => {
+    nextCfResponse = () => jsonResponse({ success: true, result: [] })
+    const work = await syncWorkerDomains.work!()
+    await work[0]!.run(new Budget(50))
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const url = new URL(String(fetchMock.mock.calls[0]![0]))
+    // 账号行：`id = acct-row-a`，`cf_account_id = cf-acct-one`（beforeEach 预置）。
+    expect(url.pathname).toBe(
+      `${new URL(CF_API_BASE).pathname}/accounts/${CF_ACCT_A}/workers/domains`,
+    )
+    expect(url.searchParams.get('per_page')).toBe('50')
+    expect(String(fetchMock.mock.calls[0]![0])).not.toContain(ROW_A)
   })
 
   it('403/9109 按 missing_scope 记账到 accounts 并缓存，UI 可读', async () => {

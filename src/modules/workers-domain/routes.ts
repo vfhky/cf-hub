@@ -71,22 +71,39 @@ interface WorkerDomainRow {
 }
 
 interface AccountRow {
+  /** D1 行 id：表单 value、解密 AAD、能力记账都用它。 */
   id: string
   name: string
+  /** `accounts.cf_account_id`：CF API 路径段用它（不是行 id）。 */
+  cf_account_id: string
   scopes: string | null
   scopes_probed_at: string | null
 }
 
-/** 一次变更要用的账号定位信息（CF 调用 + 记账）。 */
+/**
+ * 一次变更要用的账号定位信息。
+ *
+ * **两种 id 各司其职**（Task 15 修复的缺陷）：
+ * - `rowId` = `accounts.id`（D1 行 id）：取密文、解密 AAD、能力记账的 WHERE，
+ *   以及写 `worker_domains.account_id`（外键指向 `accounts.id`）都用它；
+ * - `accountId` = `accounts.cf_account_id`：CF API 路径里的账号段、审计 `account`
+ *   列用它。
+ *
+ * 用行 id 拼 CF 路径会让每个调用都打到不存在的账号——本地测试用替身 fetch 看不出来，
+ * 一上真凭据全线失败。
+ */
 interface AccountRef {
-  /** `accounts.id`（解密 AAD）。 */
+  /** `accounts.id`（解密 AAD、记账 WHERE、`worker_domains.account_id`）。 */
   rowId: string
-  /** 审计 `account` 列记这个。 */
+  /** `accounts.cf_account_id`（CF 路径段、审计 `account` 列）。 */
   accountId: string
 }
 
 async function loadAccounts(db: D1Database): Promise<AccountRow[]> {
-  return query<AccountRow>(db, 'SELECT id, name, scopes, scopes_probed_at FROM accounts')
+  return query<AccountRow>(
+    db,
+    'SELECT id, name, cf_account_id, scopes, scopes_probed_at FROM accounts',
+  )
 }
 
 /** 跨账号读全部自定义域：页面唯一数据源（只读 D1）。 */
@@ -183,7 +200,7 @@ export function workerDomainRoutes(
                synced_at = excluded.synced_at`,
           )
           .bind(
-            account.accountId,
+            account.rowId,
             domain,
             workerName,
             zone,
@@ -240,7 +257,7 @@ export function workerDomainRoutes(
         statements: [
           ctx.db
             .prepare('DELETE FROM worker_domains WHERE account_id = ? AND domain = ?')
-            .bind(account.accountId, domain),
+            .bind(account.rowId, domain),
           scopeStmt,
         ],
         audit: { action: 'worker_domain.delete', target: domain, result: 'ok' },
@@ -292,6 +309,8 @@ export function workerDomainRoutes(
     const account = form?.get('account')
     const confirmToken = form?.get('confirm_token')
     const accountId = typeof account === 'string' && account !== '' ? account : null
+    // 表单里的 account 是 D1 行 id；CF 路径要的是该行的 cf_account_id（本地查，不打 CF）。
+    const accountCfId = await cfAccountIdOfRow(accountId)
     const expected = readConfirmCookie(c)
     const domainName = typeof domain === 'string' ? domain : ''
     const worker = typeof workerName === 'string' ? workerName : ''
@@ -316,7 +335,7 @@ export function workerDomainRoutes(
             html: '<div class="error">Zone 与 Worker 必须同账号</div>',
           }
         }
-        return applyCreate(ctx, req, { rowId: accountId, accountId }, domainName, worker, zoneName)
+        return applyCreate(ctx, req, { rowId: accountId, accountId: accountCfId }, domainName, worker, zoneName)
       },
     )
     return c.html(result.html)
@@ -375,7 +394,12 @@ export function workerDomainRoutes(
     return c.html('<div class="notice">已排队</div>')
   })
 
-  /** 读自定义域所属账号（本地 D1，不打 CF）。 */
+  /**
+   * 读自定义域所属账号（本地 D1，不打 CF）。
+   *
+   * `worker_domains.account_id` 存的是 D1 行 id，故 `rowId` 直接用它；`accountId`
+   * 要的是该账号的 `cf_account_id`（CF 路径段），这里连一次 `accounts` 取出来。
+   */
   async function accountOfDomain(domain: string): Promise<AccountRef | null> {
     const rows = await query<{ account_id: string }>(
       db,
@@ -383,7 +407,24 @@ export function workerDomainRoutes(
       domain,
     )
     const row = rows[0]
-    return row === undefined ? null : { rowId: row.account_id, accountId: row.account_id }
+    if (row === undefined) return null
+    return { rowId: row.account_id, accountId: await cfAccountIdOfRow(row.account_id) }
+  }
+
+  /**
+   * D1 行 id → `accounts.cf_account_id`（本地只读，不打 CF）。
+   *
+   * 行不存在时返回空串：CF 侧会以 404/403 失败并记账——绝不"没查到就拿行 id 顶上"
+   * （那正是本次修复的缺陷）。
+   */
+  async function cfAccountIdOfRow(rowId: string | null): Promise<string> {
+    if (rowId === null) return ''
+    const rows = await query<{ cf_account_id: string }>(
+      db,
+      'SELECT cf_account_id FROM accounts WHERE id = ?',
+      rowId,
+    )
+    return rows[0]?.cf_account_id ?? ''
   }
 
   return app
