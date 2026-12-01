@@ -8,7 +8,18 @@
  * 测试跑在真实 workerd 里（WebCrypto 原生可用）。
  */
 import { describe, it, expect } from 'vitest'
-import { importKey, encryptToken, decryptToken, DecryptError } from '../../src/crypto/token'
+import {
+  importKey,
+  encryptToken,
+  decryptToken,
+  DecryptError,
+  deriveKey,
+  makeKeyCheck,
+  verifyKeyCheck,
+  generateEncKeySalt,
+  KEY_DERIVATION_ITERATIONS,
+  ENC_KEY_SALT_BYTES,
+} from '../../src/crypto/token'
 
 describe('token: AES-256-GCM + AAD', () => {
   it('AAD 绑定账号行 ID：A 的密文粘到 B 行解密失败', async () => {
@@ -58,5 +69,48 @@ describe('token: AES-256-GCM + AAD', () => {
       expect(msg).not.toContain(cipher)
       expect(msg).not.toContain('k'.repeat(32))
     }
+  })
+})
+
+describe('token: 口令派生密钥 + 密钥校验', () => {
+  // 本 describe 的局部常量：原文件用内联字面量（'A'/'secret'），这里几处用例共用同一组值故提出来。
+  const PASSPHRASE = 'correct horse battery staple'
+  const ROW = 'A'
+  const PLAINTEXT = 'secret'
+
+  it('KEY_DERIVATION_ITERATIONS 是导出常量（免费档 CPU 需一处可调）', () => {
+    expect(KEY_DERIVATION_ITERATIONS).toBe(600_000)
+  })
+
+  it('generateEncKeySalt 产出 16 字节的 base64', () => {
+    expect(atob(generateEncKeySalt()).length).toBe(ENC_KEY_SALT_BYTES)
+  })
+
+  it('同口令同盐派生出可解密的密钥', async () => {
+    const salt = generateEncKeySalt()
+    const key = await deriveKey('correct horse battery staple', salt)
+    const sealed = await encryptToken(key, ROW, PLAINTEXT)
+    expect(await decryptToken(key, ROW, sealed.cipher)).toBe(PLAINTEXT)
+  })
+
+  it('换盐后重新派生（缓存键是盐不是口令）', async () => {
+    const k1 = await deriveKey(PASSPHRASE, generateEncKeySalt())
+    const sealed = await encryptToken(k1, ROW, PLAINTEXT)
+    const k2 = await deriveKey(PASSPHRASE, generateEncKeySalt())
+    await expect(decryptToken(k2, ROW, sealed.cipher)).rejects.toBeInstanceOf(DecryptError)
+  })
+
+  it('同盐第二次派生命中缓存（同一 CryptoKey 对象）', async () => {
+    const salt = generateEncKeySalt()
+    expect(await deriveKey(PASSPHRASE, salt)).toBe(await deriveKey(PASSPHRASE, salt))
+  })
+
+  it('makeKeyCheck / verifyKeyCheck 正确口令通过、错误口令不通过', async () => {
+    const salt = generateEncKeySalt()
+    const check = await makeKeyCheck(await deriveKey(PASSPHRASE, salt))
+    expect(await verifyKeyCheck(await deriveKey(PASSPHRASE, salt), check)).toBe(true)
+    // 错误口令必须换盐：缓存键是盐（见上一用例），同盐会命中返回同一密钥，
+    // 那样就验不出"口令错"——换盐强制真正用错误口令重新派生。
+    expect(await verifyKeyCheck(await deriveKey('wrong', generateEncKeySalt()), check)).toBe(false)
   })
 })
