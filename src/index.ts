@@ -11,6 +11,8 @@
 
 import { Hono } from 'hono'
 import { ConfigError, loadConfig, type Config, type ConfigEnv } from './config'
+import { loginRoute } from './auth/login'
+import { authMiddleware } from './auth/middleware'
 
 /** 本 Worker 的绑定。secret 名刻意不出现在这里（见 config.ts 的说明）。 */
 export interface Env extends ConfigEnv {
@@ -50,7 +52,24 @@ export default {
       await next()
     })
 
-    // 路由在 Task 5 起挂载；在那之前，通过校验的请求也只是 404（无路由可命中）。
+    // 登录路由（公开）：用户名+密码、限流、签发会话。secret 从已校验配置传入。
+    app.route(
+      '/',
+      loginRoute({
+        kv: env.RATE_LIMIT,
+        db: env.DB,
+        adminUsername: config.ADMIN_USERNAME,
+        adminPasswordHash: config.ADMIN_PASSWORD_HASH,
+        sessionSecret: config.SESSION_SECRET,
+      }),
+    )
+
+    // 受保护路由：无有效会话跳 /login。登录路由（/login）是公开的，必须豁免，
+    // 否则未登录 POST /login 会被拦成 302 → 重定向死循环。
+    // 业务路由在 Task 12/13 起挂在这之后。
+    app.use('/dashboard', authMiddleware({ db: env.DB, sessionSecret: config.SESSION_SECRET }))
+    app.get('/dashboard', (c) => c.html('<!doctype html><title>dashboard</title><h1>dashboard</h1>'))
+
     return app.fetch(request, env, ctx)
   },
 

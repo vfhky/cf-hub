@@ -1,0 +1,76 @@
+/**
+ * 鉴权中间件（spec §7.3、§7.4；plan Task 7）。
+ *
+ * 无有效会话 → 302 `/login`；有效会话 → 放行（并可滑动续期）。
+ *
+ * 校验委托 `verifySession`（Task 6）：签名 → D1 行（`revoked=0`、`ver`/`sub` 相符、
+ * 未过期）→ 载荷自洽。任一条不过一律 `null`（不抛），本中间件据此跳登录。
+ *
+ * 滑动续期：命中续期窗口（`exp` 前 2 小时内）时 `maybeRefresh` 会换新 `jti`、
+ * `ver+1`，此时把新 Cookie 重设回响应（旧 Cookie 立即失效）。是否变化以 `jti`
+ * 判定（续期必换 `jti`）。
+ *
+ * 不变量：
+ * - 本模块不读 env；`SESSION_SECRET` 由 `index.ts` 从已校验的 `Config` 传入。
+ * - 跳转用 302 + `location: /login`，不含任何会话内容。
+ * - 放行分支在 `await next()` 之后重设 Cookie（若续期），不影响下游响应。
+ */
+
+import { createMiddleware } from 'hono/factory'
+import {
+  verifySession,
+  maybeRefresh,
+  SESSION_COOKIE_NAME,
+  SESSION_COOKIE_ATTRS,
+  signSession,
+} from './session'
+import type { Env, Variables } from '../index'
+
+/** 从 `Cookie` 头里取出会话 Cookie 的 `name=value` 段（无则 null）。 */
+export function readSessionCookie(cookieHeader: string | undefined): string | null {
+  if (cookieHeader === undefined || cookieHeader === '') return null
+  // Cookie 头形如 "a=1; __Host-cfhub=xxx; b=2"。
+  for (const part of cookieHeader.split(';')) {
+    const trimmed = part.trim()
+    const eq = trimmed.indexOf('=')
+    if (eq < 0) continue
+    const name = trimmed.slice(0, eq)
+    if (name === SESSION_COOKIE_NAME) return trimmed
+  }
+  return null
+}
+
+export interface AuthMiddlewareOptions {
+  /** D1 绑定。 */
+  db: D1Database
+  /** 已校验配置里的 `SESSION_SECRET`。 */
+  sessionSecret: string
+}
+
+/**
+ * 构造鉴权中间件。
+ *
+ * 依赖经参数注入（不读 env）：fail-closed 由 `index.ts` 的 `loadConfig` 保证。
+ */
+export function authMiddleware(options: AuthMiddlewareOptions) {
+  const { db, sessionSecret } = options
+  return createMiddleware<{ Bindings: Env; Variables: Variables }>(async (c, next) => {
+    const cookie = readSessionCookie(c.req.header('cookie'))
+    if (cookie === null) return c.redirect('/login')
+
+    const payload = await verifySession(db, cookie, sessionSecret)
+    if (payload === null) return c.redirect('/login')
+
+    // 命中续期窗口时 maybeRefresh 换新 jti/ver；变化则以新 Cookie 覆盖。
+    const refreshed = await maybeRefresh(db, payload, sessionSecret)
+    await next()
+
+    if (refreshed.jti !== payload.jti) {
+      const signed = await signSession(refreshed, sessionSecret)
+      c.res.headers.append(
+        'set-cookie',
+        `${SESSION_COOKIE_NAME}=${signed}; ${SESSION_COOKIE_ATTRS}`,
+      )
+    }
+  })
+}
