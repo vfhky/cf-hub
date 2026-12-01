@@ -32,3 +32,171 @@ export async function exec(
   const stmt = args.length > 0 ? db.prepare(sql).bind(...args) : db.prepare(sql)
   await stmt.run()
 }
+
+/**
+ * 测试接缝：内存 D1（真 SQL 语义、真事务回滚），供服务层测试注入 `MutationDeps`。
+ *
+ * 生产路径不用它——线上是 `env.DB`（Miniflare/workerd 的真 D1）。测试里用它而
+ * 不是 `vi.spyOn(env.DB, ...)`：spy 只能模拟"抛错"，无法表达"batch 中途失败则
+ * 变更整体回滚"；内存 store 让 `batch` 真正具备事务语义（任一语句失败则前面写
+ * 入的一条都不留），断言的是行为而不是 mock 调用次数。
+ *
+ * 支持的语句形状刻意收窄到测试用得到的那几条（`zones`/`audit` 的 INSERT、
+ * 全列 `SELECT`、`SELECT COUNT(*)`、以及 `DELETE FROM <table>` 清表），不是
+ * 通用 SQL 引擎。
+ */
+export interface MemoryDbOptions {
+  /**
+   * 让**第一次** `batch` 调用抛错（默认行为）：模拟"变更+审计"那个事务失败
+   * （D1 异常 / Worker 被回收）。`DELETE` 等清理走 `exec`，不计入 batch 次数。
+   */
+  failFirstBatch?: boolean
+}
+
+interface MemoryTable {
+  rows: Record<string, SqlValue>[]
+  columns: string[]
+}
+
+export interface MemoryDb extends D1Database {
+  /** 建测试用表（等价于迁移建表）。测试开始处调用一次。 */
+  defineSchema(): void
+}
+
+export function createMemoryDb(options: MemoryDbOptions = {}): MemoryDb {
+  const tables = new Map<string, MemoryTable>()
+  let batchCalls = 0
+
+  function table(name: string, columns: string[]): MemoryTable {
+    let t = tables.get(name)
+    if (t === undefined) {
+      t = { rows: [], columns }
+      tables.set(name, t)
+    }
+    return t
+  }
+
+  /** 表结构（测试开始处调用，等价于迁移建表）。 */
+  function define(name: string, columns: string[]): void {
+    tables.set(name, { rows: [], columns })
+  }
+
+  /** 建测试用表（等价于迁移建表）。 */
+  function defineSchema(): void {
+    define('zones', ['account_id', 'zone_id', 'name', 'status'])
+    define('audit', ['ts', 'jti', 'account', 'action', 'target', 'result', 'request_id'])
+  }
+
+  function runOne(sql: string, args: SqlValue[]): SqlValue[][] {
+    const text = sql.replace(/\s+/g, ' ').trim()
+    const insert = /^INSERT INTO (\w+) \(([^)]+)\) VALUES \(([^)]+)\)$/i.exec(text)
+    if (insert !== null) {
+      const [, name, colsRaw, valsRaw] = insert
+      const cols = colsRaw!.split(',').map((c) => c.trim())
+      // VALUES 里只允许 `?` 占位符：调用方拼字面量就是注入面，测试也不放过。
+      const placeholders = valsRaw!.split(',').map((v) => v.trim())
+      if (placeholders.some((p) => p !== '?')) {
+        throw new Error(`memory-db 只支持 ? 占位符: ${text}`)
+      }
+      if (cols.length !== args.length) {
+        throw new Error(`memory-db 参数个数不符: ${text}`)
+      }
+      const t = table(name!, cols)
+      const row: Record<string, SqlValue> = {}
+      cols.forEach((c, i) => {
+        row[c] = args[i] ?? null
+      })
+      t.rows.push(row)
+      return []
+    }
+    const del = /^DELETE FROM (\w+)$/i.exec(text)
+    if (del !== null) {
+      const t = tables.get(del[1]!)
+      if (t === undefined) throw new Error(`memory-db 未定义的表: ${del[1]}`)
+      t.rows.length = 0
+      return []
+    }
+    const count = /^SELECT COUNT\(\*\)(?: AS (\w+))? FROM (\w+)$/i.exec(text)
+    if (count !== null) {
+      const t = tables.get(count[2]!)
+      if (t === undefined) throw new Error(`memory-db 未定义的表: ${count[2]}`)
+      countCol = count[1] ?? 'n'
+      return [[t.rows.length]]
+    }
+    // 全列 SELECT（测试只用来读回整行做断言）。
+    const select = /^SELECT ([A-Za-z0-9_, ]+) FROM (\w+)$/i.exec(text)
+    if (select !== null) {
+      const cols = select[1]!.split(',').map((c) => c.trim())
+      const t = tables.get(select[2]!)
+      if (t === undefined) throw new Error(`memory-db 未定义的表: ${select[2]}`)
+      return t.rows.map((row) => cols.map((c) => row[c] ?? null))
+    }
+    throw new Error(`memory-db 不支持的语句: ${text}`)
+  }
+
+  /** 把列值数组映射成按列名索引的行对象（供 `query<T>` 断言用）。 */
+  function project(cols: string[], rows: SqlValue[][]): Record<string, SqlValue>[] {
+    return rows.map((r) => {
+      const obj: Record<string, SqlValue> = {}
+      cols.forEach((c, i) => {
+        obj[c] = r[i] ?? null
+      })
+      return obj
+    })
+  }
+
+  /** 最近一次 COUNT 查询的列名（`SELECT COUNT(*) AS n` → `n`）。 */
+  let countCol = 'n'
+
+  function statement(sql: string, args: SqlValue[]): D1PreparedStatement {
+    const stmt = {
+      bind(...values: unknown[]): D1PreparedStatement {
+        return statement(sql, values as SqlValue[])
+      },
+      async run(): Promise<D1Result> {
+        runOne(sql, args)
+        return { success: true, meta: {} as D1Meta & Record<string, unknown>, results: [] }
+      },
+      async all<T>(): Promise<D1Result<T>> {
+        const rows = runOne(sql, args)
+        let results: Record<string, SqlValue>[]
+        if (/COUNT\(\*\)/i.test(sql)) {
+          results = project([countCol], rows)
+        } else {
+          const cols = /^SELECT ([A-Za-z0-9_, ]+) FROM/i.exec(sql.replace(/\s+/g, ' ').trim())
+          results = cols === null ? [] : project(cols[1]!.split(',').map((c) => c.trim()), rows)
+        }
+        return { success: true, meta: {} as D1Meta & Record<string, unknown>, results: results as T[] }
+      },
+    }
+    return stmt as unknown as D1PreparedStatement
+  }
+
+  const db = {
+    prepare(sql: string): D1PreparedStatement {
+      return statement(sql, [])
+    },
+    defineSchema,
+    async batch<T>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+      batchCalls += 1
+      if (options.failFirstBatch === true && batchCalls === 1) throw new Error('D1 unavailable')
+      // 事务语义：先在副本上逐条应用，全部成功才提交；中途失败则一条都不留。
+      const snapshot = new Map<string, MemoryTable>()
+      for (const [k, v] of tables) snapshot.set(k, { columns: v.columns, rows: [...v.rows] })
+      try {
+        for (const s of statements) await (s as unknown as { run(): Promise<unknown> }).run()
+      } catch (err) {
+        tables.clear()
+        for (const [k, v] of snapshot) tables.set(k, v)
+        throw err
+      }
+      return []
+    },
+    async exec(sql: string): Promise<D1ExecResult> {
+      // 走 prepare().run()：带 ? 占位符的语句才能拿到 bind 的参数。
+      await statement(sql, []).run()
+      return { count: 0, duration: 0 }
+    },
+  }
+  return db as unknown as MemoryDb
+}
