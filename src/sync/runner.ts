@@ -1,0 +1,144 @@
+/**
+ * 同步任务载体（spec §10、§10.1、C1；plan Task 10）。
+ *
+ * Worker 没有后台作业运行时，故同步任务只有两个载体：
+ * - 手动"同步"按钮 → `ctx.waitUntil(runSync(...))`，立即返回"已排队"页面；
+ * - Cron Trigger → `scheduled` 入口，读同一份游标续跑。
+ *
+ * 两者共用本文件的 `runSync`，故预算、互斥、游标语义完全一致，不分叉。
+ *
+ * 行布局（`sync_runs`）：
+ * - 锁行：`id = LOCK_ROW_ID`（全局唯一），`status = 'running'`，`task` 记持锁人；
+ * - 审计行：`id = runId`，`status` 取 ok/partial/failed，`cursor` 记已处理项数。
+ * 两者并存：结束时只删锁行，审计行保留（spec §10.1 要页面展示 sync_runs 状态）。
+ *
+ * 不变量：
+ * - 开头 `acquireLock`：已有 running → 返回 `busy`，不覆盖在跑的任务、不写审计行。
+ * - 每项工作前检查 `budget.exhausted`：耗尽即中断，标 `partial` 并记已处理游标，
+ *   下轮从游标续跑（已处理项不丢、不重复）。
+ * - 工作项抛错 → 标 `failed`，游标停在最后一个成功项（失败项不推进游标）。
+ * - 全部完成 → 标 `ok`，游标清空（NULL）。
+ * - **所有出口都释放锁**（ok/partial/failed），否则锁行永久卡住。
+ * - 游标是"已处理项数"（从 0 起），续跑时从 `work[cursor]` 开始。
+ */
+
+import { Budget } from '../services/budget'
+import { acquireLock, releaseLock } from './lock'
+import { exec } from '../db/client'
+import type { SyncWorkItem } from '../modules/types'
+
+/** 一个同步工作项：`key` 只用于诊断/游标可读性，`run` 是实际执行体。 */
+export type SyncWork = SyncWorkItem
+
+/** 同步任务终态。`busy` 表示没抢到锁（已有任务在跑）。 */
+export type SyncStatus = 'ok' | 'partial' | 'failed' | 'busy'
+
+export interface SyncResult {
+  status: SyncStatus
+  /** 本轮实际处理的工作项数。 */
+  processed: number
+}
+
+export interface RunSyncOptions {
+  /** 对应 `sync_runs.task`（同时是锁行的 `task`）。 */
+  taskId: string
+  /** 本轮 run id（审计行 `sync_runs.id`）。 */
+  runId: string
+  /** 本轮预算，来自配置（`Config.SUBREQUEST_BUDGET`）。 */
+  budget: Budget
+  /** 完整工作列表；续跑时从 `cursor` 起切片。 */
+  work: SyncWork[]
+  /** 起始游标（已处理项数）；缺省 0。 */
+  cursor?: number
+  /** 当前时间（ISO-8601）；缺省 `new Date().toISOString()`。 */
+  now?: () => string
+}
+
+/**
+ * 跑一轮同步任务。
+ *
+ * @param db D1 绑定（生产是 `env.DB`）。
+ * @param ctx 只需 `waitUntil`（调用方在 waitUntil/Cron 里 await 本函数）。
+ */
+export async function runSync(
+  db: D1Database,
+  ctx: { waitUntil: (p: Promise<unknown>) => void },
+  options: RunSyncOptions,
+): Promise<SyncResult> {
+  const now = options.now ?? (() => new Date().toISOString())
+  const startCursor = options.cursor ?? 0
+
+  // 1) 互斥：已有 running → 不排第二个（不写审计行、不动别人的锁）。
+  const acquired = await acquireLock(db, options.taskId)
+  if (!acquired) return { status: 'busy', processed: 0 }
+
+  let processed = 0
+  let cursor = startCursor
+  let status: SyncStatus = 'ok'
+
+  try {
+    // 2) 审计行先落 running（与锁行并存，id = runId）。
+    await exec(
+      db,
+      'INSERT INTO sync_runs (id, task, status, cursor, started_at) VALUES (?, ?, ?, ?, ?)',
+      options.runId,
+      options.taskId,
+      'running',
+      String(startCursor),
+      now(),
+    )
+
+    // 3) 从游标续跑：逐项执行，每项前检查预算。
+    for (let i = startCursor; i < options.work.length; i++) {
+      if (options.budget.exhausted) {
+        // 预算耗尽：中断，游标停在已处理项数（下轮续跑）。
+        status = 'partial'
+        break
+      }
+      await options.work[i]!.run()
+      processed += 1
+      cursor = i + 1
+    }
+
+    // 4) 落终态。
+    if (status === 'partial') {
+      await exec(
+        db,
+        'UPDATE sync_runs SET status = ?, cursor = ?, finished_at = ? WHERE id = ?',
+        'partial',
+        String(cursor),
+        now(),
+        options.runId,
+      )
+    } else {
+      // ok：游标清空（NULL），表示没有未完成项。
+      await exec(
+        db,
+        'UPDATE sync_runs SET status = ?, cursor = NULL, finished_at = ? WHERE id = ?',
+        'ok',
+        now(),
+        options.runId,
+      )
+    }
+  } catch {
+    // 工作项抛错：标 failed，游标停在最后一个成功项（失败项不推进游标）。
+    status = 'failed'
+    await exec(
+      db,
+      'UPDATE sync_runs SET status = ?, cursor = ?, finished_at = ? WHERE id = ?',
+      'failed',
+      String(cursor),
+      now(),
+      options.runId,
+    )
+  } finally {
+    // 5) 所有出口都释放锁（ok/partial/failed）。
+    await releaseLock(db, options.taskId)
+  }
+
+ // ctx 只用于满足"同步任务经 waitUntil 承载"的契约；本函数是 async，
+  // 调用方 `ctx.waitUntil(runSync(...))` 即把它挂到来源请求的生命周期上。
+  void ctx
+
+  return { status, processed }
+}

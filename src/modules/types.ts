@@ -52,13 +52,28 @@ export interface RouteDef {
 /**
  * 同步任务声明（spec §10、§10.1）。
  *
- * `run` 由 `sync/runner.ts` 在 `ctx.waitUntil()` 或 Cron 里调用，受 subrequest
- * 预算约束；耗尽则标 `partial` 并留游标，下轮续跑。
+ * 由 `sync/runner.ts` 在 `ctx.waitUntil()` 或 Cron 里调用，受 subrequest 预算
+ * 约束；耗尽则标 `partial` 并留游标，下轮续跑。
+ *
+ * 两种用法：
+ * - `work(cursor)`：返回本轮工作项列表（推荐）。runner 逐项执行、逐项扣减预算、
+ *   耗尽标 partial 留游标——续跑与预算控制由 runner 统一负责。
+ * - `run()`：整段执行体（无逐项游标）。适合不可切分的短任务。
+ *
+ * 二者至少声明一个；`work` 优先。
  */
 export interface SyncTaskDef {
   /** 任务标识，对应 `sync_runs.task` 与游标键。 */
   taskId: string
-  /** 同步执行体。 */
+  /** 整段执行体（无逐项游标）。 */
+  run?: () => Promise<void>
+  /** 返回从 `cursor`（已处理项数）起的工作项列表。 */
+  work?: (cursor: number) => Promise<SyncWorkItem[]>
+}
+
+/** 同步工作项：`key` 用于诊断/可读性，`run` 内部自行扣减预算。 */
+export interface SyncWorkItem {
+  key: string
   run: () => Promise<void>
 }
 
