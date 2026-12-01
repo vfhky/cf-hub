@@ -38,7 +38,9 @@ const SECRETS: Record<string, string> = {
   SESSION_SECRET: 'test-session-secret-32-bytes-long',
   TOKEN_ENC_KEY: 'k'.repeat(32),
   ADMIN_USERNAME: 'admin',
-  ADMIN_PASSWORD_HASH: 'test-hash-placeholder',
+  // 形状合法的占位 hash（非真实凭据）。
+  ADMIN_PASSWORD_HASH:
+    'pbkdf2-sha256$600000$Fci2fARiCZUVxb784LYkeA==$bLp5oID/aqc/KS7sMm/iDLRGpqeYUySzbAAHfDNGVzc=',
 }
 
 /** 构造一个最小的 ExecutionContext（只用到 waitUntil）。 */

@@ -32,7 +32,8 @@ const migrations = inject('migrations')
 const USERNAME = 'admin'
 const PASSWORD = 'correct horse battery staple'
 const SESSION_SECRET = 'test-session-secret-32-bytes-long'
-const TOKEN_ENC_KEY = 'test-token-enc-key-32-bytes-placeholder'
+/** `TOKEN_ENC_KEY` 必须恰好 32 字节（`loadConfig` 会校验），故占位值也取 32 字符。 */
+const TOKEN_ENC_KEY = 'test-token-enc-key-32-bytes-0000'
 const IP = '203.0.113.7'
 
 /** 绝不能出现在任何响应体里的敏感值。 */

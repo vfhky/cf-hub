@@ -44,7 +44,9 @@ const SECRETS: Record<string, string> = {
   SESSION_SECRET: 'test-session-secret-32-bytes-long',
   TOKEN_ENC_KEY: 'k'.repeat(32),
   ADMIN_USERNAME: 'admin',
-  ADMIN_PASSWORD_HASH: 'test-hash-placeholder',
+  // 形状合法的占位 hash（非真实凭据）。
+  ADMIN_PASSWORD_HASH:
+    'pbkdf2-sha256$600000$Fci2fARiCZUVxb784LYkeA==$bLp5oID/aqc/KS7sMm/iDLRGpqeYUySzbAAHfDNGVzc=',
 }
 
 /** Token 明文替身（非真实凭据）；断言它绝不出现在任何响应体里。 */

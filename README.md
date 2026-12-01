@@ -130,18 +130,27 @@ Build command 留空；Deploy command 用 `npx wrangler deploy`，或
 
 ## 配置
 
-4 个 secret 一律不进仓库。缺任一即拒绝服务（fail-closed）：Worker 对每个请求先校验配置，
-缺 secret 返回 503「配置错误」，不挂路由、不打 CF、不读 D1。
+4 个 secret 一律不进仓库。缺任一、或格式不对，即拒绝服务（fail-closed）：Worker 对每个请求先校验配置，不挂路由、不打 CF、不读 D1，返回 503「配置错误」。
 
-| Secret | 用途 | 泄露后果 |
-| --- | --- | --- |
-| `SESSION_SECRET` | 会话 Cookie 签名 | 可伪造会话 |
-| `TOKEN_ENC_KEY` | 账号 Token 加密（AES-256-GCM，32 字节） | 可解密全部账号 Token |
-| `ADMIN_USERNAME` | 登录用户名 | — |
-| `ADMIN_PASSWORD_HASH` | 密码 PBKDF2 校验值 | 可离线爆破 |
+| Secret | 格式 | 生成 | 泄露后果 |
+| --- | --- | --- | --- |
+| `SESSION_SECRET` | 任意非空字符串 | `openssl rand -base64 32` | 可伪造会话 |
+| `TOKEN_ENC_KEY` | **恰好 32 字符** | `openssl rand -hex 16` | 可解密全部账号 Token |
+| `ADMIN_USERNAME` | 任意非空字符串 | 自己定 | — |
+| `ADMIN_PASSWORD_HASH` | `pbkdf2-sha256$<iters>$<salt>$<dk>` | 见下 | 可离线爆破 |
 
-生成方式见 `.env.example` 注释（`openssl rand -base64 32` 生成随机值）。
-`ADMIN_USERNAME` 为空同样视为配置错误，而不是「放行所有人」。
+`TOKEN_ENC_KEY` 的 32 是硬约束：`importKey` 把字符串按 UTF-8 编码后直接当 AES-256 原始
+密钥，长度不对会在启动校验处 503。注意 `openssl rand -base64 32` 是 44 字符，**不适用**
+（`openssl rand -base64 24` 才是 32 字符）。
+
+`ADMIN_PASSWORD_HASH` 用仓库里的实现现算（需要 Node >= 22.18）：
+
+```bash
+node -e "import('./src/crypto/password.ts').then(async m => console.log(await m.hashPassword(process.argv[1], m.generateSalt())))" '你的强密码'
+```
+
+输出形如 `pbkdf2-sha256$600000$<salt>$<dk>`，整串粘进 secret 即可——盐与迭代数都在串里，
+校验时自包含。`ADMIN_USERNAME` 为空同样视为配置错误，而不是「放行所有人」。
 
 非密钥配置在 `wrangler.toml`：`SUBREQUEST_BUDGET`（默认 50 免费档，付费部署改 1000，
 代码不分叉）与 Cron 表达式。
