@@ -48,6 +48,22 @@ export async function setMeta(db: D1Database, key: string, value: string): Promi
 }
 
 /**
+ * 写一个 meta 值，**仅当不存在时**（存在则不动）。
+ *
+ * 用于首次启动的盐/校验值/会话密钥：两个 isolate 并发首调时，若都用"存在即覆盖"会
+ * 互相覆盖（last-writer-wins），导致盐与校验值配对错乱 → 随机 503。改成"不存在才写"
+ * 后，并发首调只有一个写入生效，其余走 DO NOTHING，随后再读到的就是同一个值。
+ */
+export async function setMetaIfAbsent(db: D1Database, key: string, value: string): Promise<void> {
+  await exec(
+    db,
+    'INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING',
+    key,
+    value,
+  )
+}
+
+/**
  * 首次启动是否已完成：管理员用户名与口令 hash 两行都在。
  *
  * 两行齐备才算完成——只有用户名没有 hash（半写入）视为未完成，向导会重走，

@@ -20,27 +20,20 @@ import { describe, it, expect, beforeEach, inject } from 'vitest'
 import { SELF, env, applyD1Migrations } from 'cloudflare:test'
 import { isSetupComplete } from '../src/services/meta'
 import { exec, query } from '../src/db/client'
+import { clearMeta } from './helpers/seed'
 import type { TestMigration } from './global-setup'
 
 const migrations = inject('migrations')
 
-/** 假配置：确定性占位值，非真实密钥；仅为越过 `index.ts` 的 fail-closed 启动校验。 */
-const SECRETS: Record<string, string> = {
-  SESSION_SECRET: 'test-session-secret-32-bytes-long',
-  TOKEN_ENC_KEY: 'k'.repeat(32),
-  ADMIN_USERNAME: 'admin',
-  ADMIN_PASSWORD_HASH:
-    'pbkdf2-sha256$600000$Fci2fARiCZUVxb784LYkeA==$bLp5oID/aqc/KS7sMm/iDLRGpqeYUySzbAAHfDNGVzc=',
-}
+/** 假配置：口令是测试占位值（非真实密钥）；仅为越过 `index.ts` 的 fail-closed 启动校验。 */
+const TOKEN_PASSPHRASE = 'test-passphrase'
 
 beforeEach(async () => {
   await applyD1Migrations(env.DB, migrations)
   // meta 是配置表，用例间不共享状态：每个用例从空 meta 起。
-  await exec(env.DB, 'DELETE FROM meta')
-  // default project 无 secret 绑定，注入假 secret 以越过 fail-closed（同 smoke.test.ts）。
-  for (const [k, v] of Object.entries(SECRETS)) {
-    ;(env as unknown as Record<string, unknown>)[k] = v
-  }
+  await clearMeta(env.DB)
+  // default project 无 secret 绑定，注入口令以越过 fail-closed（同 smoke.test.ts）。
+  ;(env as unknown as Record<string, unknown>).TOKEN_PASSPHRASE = TOKEN_PASSPHRASE
 })
 
 /**
@@ -96,7 +89,13 @@ describe('/setup 首次运行引导', () => {
     expect(res.status).toBe(200)
     expect(await res.text()).toContain('两次密码需一致')
     expect(await isSetupComplete(env.DB)).toBe(false)
-    expect(await metaRows()).toHaveLength(0)
+    // 启动路径会写 sessionSecret/encKeySalt/encKeyCheck 三行（非凭据），故断言"凭据行不存在"
+    // 而非"meta 整表为空"——管理员用户名/hash 两行才是 isSetupComplete 的判据。
+    const credRows = await query<{ key: string }>(
+      env.DB,
+      "SELECT key FROM meta WHERE key IN ('adminUsername', 'adminPasswordHash')",
+    )
+    expect(credRows).toHaveLength(0)
   })
 
   it('缺 password_confirm 不写库并回显错误', async () => {
@@ -104,7 +103,11 @@ describe('/setup 首次运行引导', () => {
     expect(res.status).toBe(200)
     expect(await res.text()).toContain('两次密码需一致')
     expect(await isSetupComplete(env.DB)).toBe(false)
-    expect(await metaRows()).toHaveLength(0)
+    const credRows = await query<{ key: string }>(
+      env.DB,
+      "SELECT key FROM meta WHERE key IN ('adminUsername', 'adminPasswordHash')",
+    )
+    expect(credRows).toHaveLength(0)
   })
 
   it('完成后 GET/POST /setup 均不写库（302 /login）', async () => {

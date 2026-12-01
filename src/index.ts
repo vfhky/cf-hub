@@ -1,10 +1,11 @@
 /**
  * Worker 入口（spec §7.1、§10）。
  *
- * fail-closed：每个请求先 `loadConfig(env)`，缺任一必需 secret 即返回 503
- * 纯文本"配置错误"，**不挂载任何路由、不打任何 CF API、不读 D1**。
- * 错误只以 ConfigError 的形式在本模块内被吞掉：消息不进响应、不进日志、
- * 不进错误链（防 A1 泄露）。
+ * fail-closed：每个请求先 `loadConfig(env)`，缺 `TOKEN_PASSPHRASE` 即返回 503
+ * 纯文本"配置错误"，**不挂载任何路由、不打任何 CF API**。会话密钥与加密密钥
+ * 经 `getSessionSecret`/`getEncKey` 从 meta 取（缺则生成并落库），校验不过一律
+ * ConfigError → 503。错误只以 ConfigError 的形式在本模块内被吞掉：消息不进响应、
+ * 不进日志、不进错误链（防 A1 泄露）。
  *
  * 路由（§5）在 Task 5 起挂在这里；Cron（§10.1）在 Task 10 实现。
  */
@@ -16,6 +17,8 @@ import { loginRoute } from './auth/login'
 import { authMiddleware } from './auth/middleware'
 import { logoutRoute } from './auth/logout'
 import { setupRoute, setupNamespaceGate } from './setup/routes'
+import { getEncKey, getSessionSecret } from './services/secrets'
+import { getMeta, isSetupComplete, META_KEYS } from './services/meta'
 import type { SessionPayload } from './auth/session'
 import { Budget } from './services/budget'
 import { runSync, type SyncWork } from './sync/runner'
@@ -26,7 +29,6 @@ import { zoneRoutes } from './modules/zone/routes'
 import { setZoneSyncRuntime } from './modules/zone/sync'
 import { workerDomainRoutes } from './modules/workers-domain/routes'
 import { setWorkerDomainSyncRuntime } from './modules/workers-domain/sync'
-import { importKey } from './crypto/token'
 import { securityHeaders, withSecurityHeaders, errorRedaction } from './middleware/security'
 import { csrfProtect } from './middleware/csrf'
 import { newConfirmToken } from './services/mutation'
@@ -119,19 +121,26 @@ export async function runScheduled(
   modules: readonly ModuleManifest[] = registry,
 ): Promise<void> {
   let config: Config
+  let sessionSecret: string
+  let tokenEncKey: CryptoKey
   try {
     config = loadConfig(env)
+    // 会话密钥与账号 Token 加密密钥在启动期取（meta 缺则生成并落库）：缺口令/校验不过
+    // 一律 ConfigError → 静默返回（Cron 无响应可回），绝不"没配就放行"。
+    sessionSecret = await getSessionSecret(env.DB)
+    tokenEncKey = await getEncKey(env.DB, config.TOKEN_PASSPHRASE)
   } catch (err) {
     // 只有 ConfigError 才吞（转静默返回）；其它异常照常抛出，且不回显任何值。
     if (err instanceof ConfigError) return
     throw err
   }
+  void sessionSecret
 
   // 同步任务的运行时（db/key）必须在这里注入：Cron 在冷 isolate 里起跑，
   // `fetch` 那条路的 `setZoneSyncRuntime` 根本没执行过，否则 `work()` 会
   // 因 runtime 为空返回 [] → 该行被标 ok 却什么都没做（评审 Important 3）。
-  setZoneSyncRuntime({ db: env.DB, key: await importKey(config.TOKEN_ENC_KEY) })
-  setWorkerDomainSyncRuntime({ db: env.DB, key: await importKey(config.TOKEN_ENC_KEY) })
+  setZoneSyncRuntime({ db: env.DB, key: tokenEncKey })
+  setWorkerDomainSyncRuntime({ db: env.DB, key: tokenEncKey })
 
   const pending = await collectPendingSync(env.DB, modules)
   for (const task of pending) {
@@ -148,8 +157,14 @@ export async function runScheduled(
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     let config: Config
+    let sessionSecret: string
+    let tokenEncKey: CryptoKey
     try {
       config = loadConfig(env)
+      // 会话密钥与账号 Token 加密密钥在启动期取（meta 缺则生成并落库）：缺口令/校验不过
+      // 一律 ConfigError → 503，绝不"没配就放行"。
+      sessionSecret = await getSessionSecret(env.DB)
+      tokenEncKey = await getEncKey(env.DB, config.TOKEN_PASSPHRASE)
     } catch (err) {
       // 只有 ConfigError 才转 503；其它异常照常抛出（由 runtime 处理），
       // 且不把 err 放进响应或日志，避免值经错误链外泄。
@@ -198,21 +213,27 @@ export default {
     // 新增受保护前缀加进 `PROTECTED_PREFIXES`；必须注册在任何 `app.route()` 之前。
     // 每个前缀挂两个形状：`/zones` 本身 + `/zones/*` 全部子路径（TrieRouter 的 `*`
     // 只匹配子路径，不含前缀本身）。
-    const authMw = authMiddleware({ db: env.DB, sessionSecret: config.SESSION_SECRET })
+    const authMw = authMiddleware({ db: env.DB, sessionSecret })
     const PROTECTED_PREFIXES = ['/dashboard', '/zones', '/worker-domains', '/logout']
     for (const prefix of PROTECTED_PREFIXES) {
       app.use(prefix, authMw)
       app.use(`${prefix}/*`, authMw)
     }
 
+    // 管理员凭据从 meta 取（/setup 写入）：首次运行已完成才挂登录路由（isSetupComplete
+    // 保证 GET /login 未完成时跳 /setup）。凭据缺失（未完成）时登录路由仍挂载，但
+    // isSetupComplete 会把 GET 导向 /setup，POST 走 verifyPassword(空 hash) → 401。
+    const adminUsername = (await getMeta(env.DB, META_KEYS.adminUsername)) ?? ''
+    const adminPasswordHash = (await getMeta(env.DB, META_KEYS.adminPasswordHash)) ?? ''
     app.route(
       '/',
       loginRoute({
         kv: env.RATE_LIMIT,
         db: env.DB,
-        adminUsername: config.ADMIN_USERNAME,
-        adminPasswordHash: config.ADMIN_PASSWORD_HASH,
-        sessionSecret: config.SESSION_SECRET,
+        adminUsername,
+        adminPasswordHash,
+        sessionSecret,
+        isSetupComplete: () => isSetupComplete(env.DB),
       }),
     )
     // 登出（spec §7.3 精确吊销）：吊销当前会话的 jti 并清 Cookie。
@@ -220,7 +241,6 @@ export default {
 
     // Zone 模块（spec §8）：路由依赖经参数注入（窄注入，模块不读 env）。
     // 同步任务的 db/key 是运行时资源，经 setZoneSyncRuntime 注入（SyncTaskDef 无参）。
-    const tokenEncKey = await importKey(config.TOKEN_ENC_KEY)
     setZoneSyncRuntime({ db: env.DB, key: tokenEncKey })
     // Workers 自定义域同步任务的运行时（db/key）同样在这里注入（SyncTaskDef 无参）。
     setWorkerDomainSyncRuntime({ db: env.DB, key: tokenEncKey })
@@ -228,7 +248,7 @@ export default {
       '/zones',
       zoneRoutes({
         db: env.DB,
-        tokenEncKey: config.TOKEN_ENC_KEY,
+        tokenEncKey,
         subrequestBudget: config.SUBREQUEST_BUDGET,
       }),
     )
@@ -236,7 +256,7 @@ export default {
       '/worker-domains',
       workerDomainRoutes({
         db: env.DB,
-        tokenEncKey: config.TOKEN_ENC_KEY,
+        tokenEncKey,
         subrequestBudget: config.SUBREQUEST_BUDGET,
       }),
     )
@@ -268,8 +288,9 @@ export default {
 
   // Cron（spec §10.1）：定时起跑，读同一份游标续跑。
   //
-  // fail-closed：与 fetch 同规矩——先 loadConfig，缺任一必需 secret 即直接返回，
-  // 不读 D1、不跑同步、不打 CF。Cron 没有响应可回，故静默返回（绝不"没配就放行"）。
+  // fail-closed：与 fetch 同规矩——先 loadConfig + getSessionSecret + getEncKey，
+  // 缺口令/校验不过即直接返回，不跑同步、不打 CF。Cron 没有响应可回，故静默返回
+  // （绝不"没配就放行"）。
   //
   // 生产唯一的派发路径：扫 sync_runs 里 status='partial' 的任务，逐个从游标续跑。
   // 工作项由注册表模块提供（Task 12/13 的 syncZones / syncWorkerDomains）。

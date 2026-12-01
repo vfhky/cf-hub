@@ -58,15 +58,6 @@ function fromBase64(value: string): Uint8Array {
   return bytes
 }
 
-/** 把 32 字符的 TOKEN_ENC_KEY 原始字符串导入为 AES-256-GCM 密钥。 */
-export async function importKey(raw: string): Promise<CryptoKey> {
-  const bytes = new TextEncoder().encode(raw)
-  return crypto.subtle.importKey('raw', bytes, { name: 'AES-GCM' }, false, [
-    'encrypt',
-    'decrypt',
-  ])
-}
-
 /** 生成加密密钥用的随机盐（base64）。每部署随机一次，存 D1 供派生时取用。 */
 export function generateEncKeySalt(): string {
   return toBase64(crypto.getRandomValues(new Uint8Array(ENC_KEY_SALT_BYTES)))

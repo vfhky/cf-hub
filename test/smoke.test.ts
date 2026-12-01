@@ -19,8 +19,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi, inject } from 'vitest'
 import { SELF, env, applyD1Migrations } from 'cloudflare:test'
 import { exec, query } from '../src/db/client'
-import { generateSalt, hashPassword } from '../src/crypto/password'
-import { importKey, encryptToken } from '../src/crypto/token'
+import { encryptToken } from '../src/crypto/token'
+import { getEncKey } from '../src/services/secrets'
+import { seedSetup, clearMeta } from './helpers/seed'
 import { setZoneSyncRuntime } from '../src/modules/zone/sync'
 import { setWorkerDomainSyncRuntime } from '../src/modules/workers-domain/sync'
 import { CF_API_BASE } from '../src/integrations/cf/client'
@@ -28,17 +29,10 @@ import type { TestMigration } from './global-setup'
 
 const migrations = inject('migrations')
 
-/** 假配置：全部是测试占位值，不是真实密钥。 */
+/** 假配置：口令是测试占位值（非真实密钥）；管理员凭据/会话密钥/盐由 seedSetup 播种进 meta。 */
 const USERNAME = 'admin'
 const PASSWORD = 'correct horse battery staple'
-const SECRETS: Record<string, string> = {
-  SESSION_SECRET: 'test-session-secret-32-bytes-long',
-  TOKEN_ENC_KEY: 'k'.repeat(32),
-  ADMIN_USERNAME: USERNAME,
-  // 形状合法的占位 hash（非真实凭据）；登录流程在下方用 hashPassword 现算后覆盖。
-  ADMIN_PASSWORD_HASH:
-    'pbkdf2-sha256$600000$Fci2fARiCZUVxb784LYkeA==$bLp5oID/aqc/KS7sMm/iDLRGpqeYUySzbAAHfDNGVzc=',
-}
+const TOKEN_PASSPHRASE = 'test-passphrase'
 
 /** Token 明文替身（非真实凭据）；断言它绝不出现在任何响应体里。 */
 const PLAINTEXT = 'cf-token-plaintext-canary-0123456789'
@@ -54,7 +48,7 @@ const CF_ACCOUNT_ID = 'cf-acct-smoke'
 let sessionCookie: string
 
 /** 整条链路里绝不能出现的敏感值。密文/nonce 在 beforeEach 里补上。 */
-const FORBIDDEN_IN_BODY: string[] = [PLAINTEXT, PASSWORD, ...Object.values(SECRETS)]
+const FORBIDDEN_IN_BODY: string[] = [PLAINTEXT, PASSWORD, TOKEN_PASSPHRASE]
 
 interface SyncRunRow {
   id: string
@@ -118,11 +112,13 @@ beforeEach(async () => {
   for (const table of ['zones', 'worker_domains', 'accounts', 'audit', 'sessions', 'sync_runs']) {
     await exec(env.DB, `DELETE FROM ${table}`)
   }
-  for (const [k, v] of Object.entries(SECRETS)) {
-    ;(env as unknown as Record<string, unknown>)[k] = v
-  }
+  // default project 无 secret 绑定：注入口令以越过 fail-closed（同 zone.test.ts 同法）。
+  ;(env as unknown as Record<string, unknown>).TOKEN_PASSPHRASE = TOKEN_PASSPHRASE
+  // 播种首次运行的五行 meta（管理员凭据/会话密钥/加密盐/校验值），替掉原先塞 4 个 secret。
+  await clearMeta(env.DB)
+  await seedSetup(env.DB, { username: USERNAME, password: PASSWORD, passphrase: TOKEN_PASSPHRASE })
 
-  const key = await importKey(SECRETS.TOKEN_ENC_KEY!)
+  const key = await getEncKey(env.DB, TOKEN_PASSPHRASE)
   // 同步任务的运行时（db/key）在正常请求里由 index.ts 注入；本文件也走 SELF.fetch，
   // 但显式注入同一份，避免依赖"某个用例先跑过"的隐式状态。
   setZoneSyncRuntime({ db: env.DB, key })
@@ -139,13 +135,6 @@ beforeEach(async () => {
     CF_ACCOUNT_ID,
     sealed.cipher,
     sealed.nonce,
-  )
-
-  // 现算密码 hash 写进注入的 ADMIN_PASSWORD_HASH 绑定（env 是同一份对象）：
-  // 登录走真实 PBKDF2 校验，不是绕过。
-  ;(env as unknown as Record<string, unknown>).ADMIN_PASSWORD_HASH = await hashPassword(
-    PASSWORD,
-    generateSalt(),
   )
 
   // 清限流计数（KV 跨用例持久，不清会串扰）。
@@ -256,6 +245,41 @@ describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可
     const sessions = await query<{ jti: string; sub: string }>(env.DB, 'SELECT jti, sub FROM sessions')
     expect(sessions).toHaveLength(1)
     expect(sessions[0]!.sub).toBe(USERNAME)
+  })
+
+  // Task 4 Important 2 回归：/setup 写入 meta 的凭据必须能真正登录——否则 Task 4/5
+  // 的先后顺序缺口（setup 写一套凭据、login 读另一套）无人看守，首次部署锁死。
+  it('/setup 写入的凭据可端到端登录（setup → login 链路贯通）', async () => {
+    // 从空 meta 起：模拟首次部署，向导尚未跑过。
+    await clearMeta(env.DB)
+    await exec(env.DB, 'DELETE FROM sessions')
+
+    // 未完成时 GET /login 应跳 /setup（管理员尚不存在）。
+    const anonLogin = await SELF.fetch('https://cf-hub.test/login', { redirect: 'manual' })
+    expect(anonLogin.status).toBe(302)
+    expect(anonLogin.headers.get('location')).toBe('/setup')
+
+    // 走真实 /setup 写入凭据（不是 seedSetup 直插）。
+    const setupRes = await SELF.fetch('https://cf-hub.test/setup', {
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        origin: 'https://cf-hub.test',
+      },
+      body: new URLSearchParams({
+        username: USERNAME,
+        password: PASSWORD,
+        password_confirm: PASSWORD,
+      }).toString(),
+    })
+    expect(setupRes.status).toBe(302)
+    expect(setupRes.headers.get('location')).toBe('/login')
+
+    // 用 /setup 刚写入的凭据登录：必须成功（302 + Cookie），证明两侧读同一份 meta。
+    const loginRes = await login(new URLSearchParams({ username: USERNAME, password: PASSWORD }))
+    expect(loginRes.status).toBe(302)
+    expect(loginRes.headers.get('set-cookie')).toContain('__Host-')
   })
 
   it('登录后跟随真实跳转落到跨账号仪表盘（不是 404、不是 stub）', async () => {
@@ -513,5 +537,17 @@ describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可
     })
     expect(row.task).toBe('syncZones')
     expect(await lockRows()).toHaveLength(0)
+  })
+
+  it('缺口令时 /setup 返回 503（fail-closed 先于路由）', async () => {
+    const saved = (env as unknown as Record<string, unknown>).TOKEN_PASSPHRASE
+    delete (env as unknown as Record<string, unknown>).TOKEN_PASSPHRASE
+    try {
+      const res = await SELF.fetch('https://cf-hub.test/setup')
+      expect(res.status).toBe(503)
+      expect(await res.text()).toBe('配置错误')
+    } finally {
+      ;(env as unknown as Record<string, unknown>).TOKEN_PASSPHRASE = saved
+    }
   })
 })

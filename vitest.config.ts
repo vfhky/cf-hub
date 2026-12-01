@@ -8,19 +8,11 @@ const base = {
   remoteBindings: false,
 } as const
 
-// 登录流程测试需要 4 个 secret 才能通过 fail-closed 启动校验。这些是**确定性
-// 假值**（非真实密钥），只存在于测试配置里，仓库与生产中都不出现；密码 hash 由
-// 测试在运行时用 `hashPassword` 现算并写入 D1（见 login.test.ts），此处仅占位。
-//
-// 形状必须与 `loadConfig` 的校验一致：`TOKEN_ENC_KEY` 恰好 32 字节、`ADMIN_PASSWORD_HASH`
-// 形如 `pbkdf2-sha256$<iters>$<salt>$<dk>`。形状不对会在启动校验处 503，
-// 测试就会以"页面打不开"失败，掩盖真正的断言。
+// 登录流程测试需要 `TOKEN_PASSPHRASE` 才能通过 fail-closed 启动校验。这是**确定性
+// 假值**（非真实密钥），只存在于测试配置里；管理员凭据、会话密钥、加密盐/校验值由
+// 测试在运行时播种进 meta（见 test/helpers/seed.ts），此处仅提供口令。
 const loginTestBindings = {
-  ADMIN_USERNAME: 'admin',
-  ADMIN_PASSWORD_HASH:
-    'pbkdf2-sha256$600000$Fci2fARiCZUVxb784LYkeA==$bLp5oID/aqc/KS7sMm/iDLRGpqeYUySzbAAHfDNGVzc=',
-  SESSION_SECRET: 'test-session-secret-32-bytes-long',
-  TOKEN_ENC_KEY: 'k'.repeat(32),
+  TOKEN_PASSPHRASE: 'test-passphrase',
 }
 
 // 两个 project 用不同的绑定：

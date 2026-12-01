@@ -42,7 +42,6 @@ import { runMutation, newConfirmToken, type MutationRequest, type MutationOutcom
 import { Budget } from '../../services/budget'
 import { runSync } from '../../sync/runner'
 import { acquireLock } from '../../sync/lock'
-import { importKey } from '../../crypto/token'
 import { readConfirmCookie, CONFIRM_COOKIE_NAME } from '../../middleware/csrf'
 import { escapeHtml } from '../../views/html'
 import { renderWorkerDomainPage } from '../../views/dashboard-view'
@@ -60,8 +59,8 @@ export { CONFIRM_COOKIE_NAME }
 
 /** 路由要用的、超出 `ModuleDeps` 的窄依赖（由 `index.ts` 从已校验配置传入）。 */
 export interface WorkerDomainRouteOptions extends ModuleDeps {
-  /** 已校验配置里的 `TOKEN_ENC_KEY`（导入 AES 密钥用）。 */
-  tokenEncKey: string
+  /** 账号 Token 的 AES 密钥（`getEncKey` 派生；密钥句柄不进本模块）。 */
+  tokenEncKey: CryptoKey
   /** 每请求 CF subrequest 上限（来自 `Config.SUBREQUEST_BUDGET`）。 */
   subrequestBudget: number
 }
@@ -141,8 +140,8 @@ export function workerDomainRoutes(
   const { db, tokenEncKey, subrequestBudget } = options
   const app = new Hono<{ Bindings: Env; Variables: Variables }>()
 
-  // 密钥只导入一次（导入的是 CryptoKey 句柄，不是明文）。
-  const keyPromise = importKey(tokenEncKey)
+  // 密钥由 index.ts 派生后传入（CryptoKey 句柄，不是明文）；本模块不再导入。
+  const keyPromise = Promise.resolve(tokenEncKey)
 
   /**
    * 组装 `MutationRequest`：`jti` 是**当前会话**的 `jti`（spec §7.6 的审计字段）。

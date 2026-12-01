@@ -7,8 +7,7 @@
 # 需要的 GitHub Secrets（Settings → Secrets and variables → Actions）：
 #   CLOUDFLARE_API_TOKEN   —— 建议最小权限：Account → D1 → Edit、Workers Scripts → Edit
 #   CLOUDFLARE_ACCOUNT_ID
-# 4 个应用 secret（SESSION_SECRET / TOKEN_ENC_KEY / ADMIN_USERNAME /
-# ADMIN_PASSWORD_HASH）不进 GitHub Secrets：它们由 `wrangler secret bulk`
+# 应用 secret（TOKEN_PASSPHRASE）不进 GitHub Secrets：它由 `wrangler secret bulk`
 # 直接写进 Worker（见 README「GitHub Actions」一节），仓库与 CI 日志里都不出现。
 name: deploy
 

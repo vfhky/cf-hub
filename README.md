@@ -126,31 +126,24 @@ Build command 留空；Deploy command 用 `npx wrangler deploy`，或
 - `CLOUDFLARE_API_TOKEN`：最小权限（Account → D1 → Edit、Workers Scripts → Edit）
 - `CLOUDFLARE_ACCOUNT_ID`
 
-4 个应用 secret 不进 GitHub Secrets，用 `wrangler secret bulk` 直接写进 Worker。
+应用 secret（`TOKEN_PASSPHRASE`）不进 GitHub Secrets，用 `wrangler secret bulk` 直接写进 Worker。
 
 ## 配置
 
-4 个 secret 一律不进仓库。缺任一、或格式不对，即拒绝服务（fail-closed）：Worker 对每个请求先校验配置，不挂路由、不打 CF、不读 D1，返回 503「配置错误」。
+配置面已收口到单个 `TOKEN_PASSPHRASE`（部署简化）：账号 Token 的加密密钥由口令 +
+每部署随机盐派生（盐/校验值落 D1 的 meta 表），会话密钥、管理员凭据由首次运行向导
+`/setup` 写入 meta。故不再需要 `SESSION_SECRET` / `TOKEN_ENC_KEY` / `ADMIN_USERNAME` /
+`ADMIN_PASSWORD_HASH` 四个 secret。
+
+`TOKEN_PASSPHRASE` 不进仓库。缺失、或为空/纯空白，即拒绝服务（fail-closed）：Worker 对每个
+请求先校验配置，不挂路由、不打 CF，返回 503「配置错误」。
 
 | Secret | 格式 | 生成 | 泄露后果 |
 | --- | --- | --- | --- |
-| `SESSION_SECRET` | 任意非空字符串 | `openssl rand -base64 32` | 可伪造会话 |
-| `TOKEN_ENC_KEY` | **恰好 32 字符** | `openssl rand -hex 16` | 可解密全部账号 Token |
-| `ADMIN_USERNAME` | 任意非空字符串 | 自己定 | — |
-| `ADMIN_PASSWORD_HASH` | `pbkdf2-sha256$<iters>$<salt>$<dk>` | 见下 | 可离线爆破 |
+| `TOKEN_PASSPHRASE` | 任意非空字符串 | `openssl rand -base64 32` | 可解密全部账号 Token |
 
-`TOKEN_ENC_KEY` 的 32 是硬约束：`importKey` 把字符串按 UTF-8 编码后直接当 AES-256 原始
-密钥，长度不对会在启动校验处 503。注意 `openssl rand -base64 32` 是 44 字符，**不适用**
-（`openssl rand -base64 24` 才是 32 字符）。
-
-`ADMIN_PASSWORD_HASH` 用仓库里的实现现算（需要 Node >= 22.18）：
-
-```bash
-node -e "import('./src/crypto/password.ts').then(async m => console.log(await m.hashPassword(process.argv[1], m.generateSalt())))" '你的强密码'
-```
-
-输出形如 `pbkdf2-sha256$600000$<salt>$<dk>`，整串粘进 secret 即可——盐与迭代数都在串里，
-校验时自包含。`ADMIN_USERNAME` 为空同样视为配置错误，而不是「放行所有人」。
+口令只在派生密钥那一瞬存在，不落盘、不进日志、不进错误链。首次部署访问 `/setup` 创建管理员
+凭据（写入 meta），之后登录页可用。
 
 非密钥配置在 `wrangler.toml`：`SUBREQUEST_BUDGET`（默认 50 免费档，付费部署改 1000，
 代码不分叉）与 Cron 表达式。

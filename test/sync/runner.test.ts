@@ -21,6 +21,7 @@ import { env, applyD1Migrations } from 'cloudflare:test'
 import worker, { runScheduled } from '../../src/index'
 import { exec, query } from '../../src/db/client'
 import { Budget } from '../../src/services/budget'
+import { seedSetup, clearMeta } from '../helpers/seed'
 import {
   acquireLock,
   releaseLock,
@@ -33,15 +34,8 @@ import type { TestMigration } from '../global-setup'
 
 const migrations = inject('migrations')
 
-/** 测试用假 secret（非真实密钥），只在运行时塞进 env 以通过 fail-closed 校验。 */
-const SECRETS: Record<string, string> = {
-  SESSION_SECRET: 'test-session-secret-32-bytes-long',
-  TOKEN_ENC_KEY: 'k'.repeat(32),
-  ADMIN_USERNAME: 'admin',
-  // 形状合法的占位 hash（非真实凭据）。
-  ADMIN_PASSWORD_HASH:
-    'pbkdf2-sha256$600000$Fci2fARiCZUVxb784LYkeA==$bLp5oID/aqc/KS7sMm/iDLRGpqeYUySzbAAHfDNGVzc=',
-}
+/** 测试用假口令（非真实密钥），只在运行时塞进 env 以通过 fail-closed 校验。 */
+const TOKEN_PASSPHRASE = 'test-passphrase'
 
 /** 构造一个最小的 ExecutionContext（只用到 waitUntil）。 */
 function fakeCtx(): ExecutionContext {
@@ -85,10 +79,11 @@ async function clearRuns(): Promise<void> {
 beforeEach(async () => {
   await applyD1Migrations(env.DB, migrations)
   await clearRuns()
-  // 注入假 secret：让 index.ts 的 fail-closed 校验通过（default project 默认无 secret）。
-  for (const [k, v] of Object.entries(SECRETS)) {
-    ;(env as unknown as Record<string, unknown>)[k] = v
-  }
+  // 注入口令：让 index.ts 的 fail-closed 校验通过（default project 默认无 secret）。
+  ;(env as unknown as Record<string, unknown>).TOKEN_PASSPHRASE = TOKEN_PASSPHRASE
+  // 播种五行 meta（管理员凭据/会话密钥/加密盐/校验值）：scheduled 路径要 getEncKey/getSessionSecret。
+  await clearMeta(env.DB)
+  await seedSetup(env.DB, { username: 'admin', password: 'correct horse battery staple', passphrase: TOKEN_PASSPHRASE })
 })
 
 describe('Budget：显式受控的 subrequest 额度（spec §10、C1）', () => {
@@ -408,8 +403,8 @@ describe('Cron scheduled：读游标续跑（spec §10.1）', () => {
   })
 
   it('fail-closed：缺必需 secret 时 scheduled 不跑同步（不读 D1、不建行）', async () => {
-    // 清掉一个必需 secret，模拟未配置。
-    delete (env as unknown as Record<string, unknown>).SESSION_SECRET
+    // 清掉口令，模拟未配置。
+    delete (env as unknown as Record<string, unknown>).TOKEN_PASSPHRASE
     await exec(
       env.DB,
       `INSERT INTO sync_runs (id, task, status, cursor)

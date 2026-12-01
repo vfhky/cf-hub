@@ -10,16 +10,6 @@ import { describe, it, expect, vi } from 'vitest'
 import { SELF, env } from 'cloudflare:test'
 import { REQUIRED_SECRETS } from '../src/config'
 
-/** 绝不能出现在响应里的东西：secret 值本身、以及任何账号数据。 */
-const FORBIDDEN_IN_BODY = [
-  ...REQUIRED_SECRETS,
-  'token',
-  'Token',
-  'cf_account_id',
-  'accounts',
-  'cipher',
-]
-
 describe('bootstrap: fail-closed', () => {
   it('env 确实缺 secret（前置条件）', () => {
     for (const name of REQUIRED_SECRETS) {
@@ -27,15 +17,12 @@ describe('bootstrap: fail-closed', () => {
     }
   })
 
-  it('缺 secret 时 worker 拒绝服务（503，且不回显任何敏感数据）', async () => {
-    // 路由尚未挂载（Task 5+），任何路径都必须被 fail-closed 拦在 503。
-    const res = await SELF.fetch('https://cf-hub.test/')
-    expect(res.status).toBe(503)
-
-    const body = await res.text()
-    expect(body).toBe('配置错误')
-    for (const needle of FORBIDDEN_IN_BODY) {
-      expect(body.includes(needle), `503 body 不得包含 ${needle}`).toBe(false)
+  it('缺 secret 时任意路径（含 /setup）均 503 纯文本「配置错误」', async () => {
+    // 路由尚未挂载（fail-closed 在挂载前就返回），任何路径都必须被拦在 503。
+    for (const path of ['/', '/setup', '/login', '/zones', '/anything']) {
+      const res = await SELF.fetch(`https://cf-hub.test${path}`)
+      expect(res.status, path).toBe(503)
+      expect(await res.text(), path).toBe('配置错误')
     }
   })
 

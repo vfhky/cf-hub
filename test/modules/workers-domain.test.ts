@@ -23,7 +23,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi, inject } from 'vitest'
 import { SELF, env, applyD1Migrations } from 'cloudflare:test'
 import { exec, query } from '../../src/db/client'
-import { importKey, encryptToken } from '../../src/crypto/token'
+import { encryptToken } from '../../src/crypto/token'
+import { getEncKey, getSessionSecret } from '../../src/services/secrets'
+import { seedSetup, clearMeta } from '../helpers/seed'
 import { issueSession } from '../../src/auth/session'
 import { Budget } from '../../src/services/budget'
 import { runSync } from '../../src/sync/runner'
@@ -40,15 +42,10 @@ function fakeCtx(): ExecutionContext {
   return { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext
 }
 
-/** 假配置：全部是测试占位值，不是真实密钥。 */
-const SECRETS: Record<string, string> = {
-  SESSION_SECRET: 'test-session-secret-32-bytes-long',
-  TOKEN_ENC_KEY: 'k'.repeat(32),
-  ADMIN_USERNAME: 'admin',
-  // 形状合法的占位 hash（非真实凭据）。
-  ADMIN_PASSWORD_HASH:
-    'pbkdf2-sha256$600000$Fci2fARiCZUVxb784LYkeA==$bLp5oID/aqc/KS7sMm/iDLRGpqeYUySzbAAHfDNGVzc=',
-}
+/** 假配置：口令是测试占位值（非真实密钥）；管理员凭据/会话密钥/盐由 seedSetup 播种进 meta。 */
+const TOKEN_PASSPHRASE = 'test-passphrase'
+const USERNAME = 'admin'
+const PASSWORD = 'correct horse battery staple'
 
 /** Token 明文替身（非真实凭据）；断言它绝不出现在任何响应体里。 */
 const PLAINTEXT = 'cf-token-plaintext-canary-0123456789'
@@ -157,7 +154,7 @@ async function waitFor<T>(
 }
 
 /** 绝不能出现在任何响应体里的敏感值（A1）。密文/nonce 在 beforeEach 里补上。 */
-const FORBIDDEN_IN_BODY: string[] = [PLAINTEXT, ...Object.values(SECRETS)]
+const FORBIDDEN_IN_BODY: string[] = [PLAINTEXT, PASSWORD, TOKEN_PASSPHRASE]
 
 beforeEach(async () => {
   vi.restoreAllMocks()
@@ -171,11 +168,12 @@ beforeEach(async () => {
   await exec(env.DB, 'DELETE FROM audit')
   await exec(env.DB, 'DELETE FROM sessions')
   await exec(env.DB, 'DELETE FROM sync_runs')
-  for (const [k, v] of Object.entries(SECRETS)) {
-    ;(env as unknown as Record<string, unknown>)[k] = v
-  }
+  // default project 无 secret 绑定：注入口令以越过 fail-closed，并播种五行 meta。
+  ;(env as unknown as Record<string, unknown>).TOKEN_PASSPHRASE = TOKEN_PASSPHRASE
+  await clearMeta(env.DB)
+  await seedSetup(env.DB, { username: USERNAME, password: PASSWORD, passphrase: TOKEN_PASSPHRASE })
 
-  const key = await importKey(SECRETS.TOKEN_ENC_KEY!) // 32 字节
+  const key = await getEncKey(env.DB, TOKEN_PASSPHRASE)
   // 同步任务的运行时（db/key）由 index.ts 在正常请求/Cron 里注入；直接测 work() 时
   // 不走 fetch，故这里显式注入同一份，避免依赖"上一个用例跑过 fetch"的隐式状态。
   setWorkerDomainSyncRuntime({ db: env.DB, key })
@@ -260,7 +258,7 @@ beforeEach(async () => {
     'wd-a.example.com',
   )
 
-  const { cookie: signed } = await issueSession(env.DB, 'admin', SECRETS.SESSION_SECRET!)
+  const { cookie: signed } = await issueSession(env.DB, 'admin', await getSessionSecret(env.DB))
   cookie = signed.split(';')[0]
 })
 

@@ -21,7 +21,9 @@ import { describe, it, expect, beforeEach, afterEach, vi, inject } from 'vitest'
 import { SELF, env, applyD1Migrations } from 'cloudflare:test'
 import { Hono } from 'hono'
 import { exec, query } from '../../src/db/client'
-import { importKey, encryptToken } from '../../src/crypto/token'
+import { encryptToken } from '../../src/crypto/token'
+import { getEncKey, getSessionSecret } from '../../src/services/secrets'
+import { seedSetup, clearMeta } from '../helpers/seed'
 import { issueSession } from '../../src/auth/session'
 import { setZoneSyncRuntime } from '../../src/modules/zone/sync'
 import { securityHeaders, internalErrorResponse, logDetail, errorRedaction } from '../../src/middleware/security'
@@ -29,15 +31,10 @@ import type { TestMigration } from '../global-setup'
 
 const migrations = inject('migrations')
 
-/** 假配置：全部是测试占位值，不是真实密钥。 */
-const SECRETS: Record<string, string> = {
-  SESSION_SECRET: 'test-session-secret-32-bytes-long',
-  TOKEN_ENC_KEY: 'k'.repeat(32),
-  ADMIN_USERNAME: 'admin',
-  // 形状合法的占位 hash（非真实凭据）。
-  ADMIN_PASSWORD_HASH:
-    'pbkdf2-sha256$600000$Fci2fARiCZUVxb784LYkeA==$bLp5oID/aqc/KS7sMm/iDLRGpqeYUySzbAAHfDNGVzc=',
-}
+/** 假配置：口令是测试占位值（非真实密钥）；管理员凭据/会话密钥/盐由 seedSetup 播种进 meta。 */
+const TOKEN_PASSPHRASE = 'test-passphrase'
+const USERNAME = 'admin'
+const PASSWORD = 'correct horse battery staple'
 
 /** Token 明文替身（非真实凭据）；断言它绝不出现在任何响应体里。 */
 const PLAINTEXT = 'cf-token-plaintext-canary-0123456789'
@@ -55,7 +52,7 @@ let cookie: string
 let createForm: { token: string; cookie: string }
 
 /** 绝不能出现在任何响应体里的敏感值（A1）。 */
-const FORBIDDEN_IN_BODY: string[] = [PLAINTEXT, ...Object.values(SECRETS)]
+const FORBIDDEN_IN_BODY: string[] = [PLAINTEXT, PASSWORD, TOKEN_PASSPHRASE]
 
 beforeEach(async () => {
   vi.restoreAllMocks()
@@ -65,11 +62,12 @@ beforeEach(async () => {
   for (const table of ['zones', 'worker_domains', 'accounts', 'audit', 'sessions', 'sync_runs']) {
     await exec(env.DB, `DELETE FROM ${table}`)
   }
-  for (const [k, v] of Object.entries(SECRETS)) {
-    ;(env as unknown as Record<string, unknown>)[k] = v
-  }
+  // default project 无 secret 绑定：注入口令以越过 fail-closed，并播种五行 meta。
+  ;(env as unknown as Record<string, unknown>).TOKEN_PASSPHRASE = TOKEN_PASSPHRASE
+  await clearMeta(env.DB)
+  await seedSetup(env.DB, { username: USERNAME, password: PASSWORD, passphrase: TOKEN_PASSPHRASE })
 
-  const key = await importKey(SECRETS.TOKEN_ENC_KEY!)
+  const key = await getEncKey(env.DB, TOKEN_PASSPHRASE)
   setZoneSyncRuntime({ db: env.DB, key })
   const a = await encryptToken(key, ROW_A, PLAINTEXT)
   FORBIDDEN_IN_BODY.push(a.cipher, a.nonce)
@@ -96,7 +94,7 @@ beforeEach(async () => {
     0,
   )
 
-  const { cookie: signed } = await issueSession(env.DB, 'admin', SECRETS.SESSION_SECRET!)
+  const { cookie: signed } = await issueSession(env.DB, 'admin', await getSessionSecret(env.DB))
   cookie = signed.split(';')[0]
   createForm = await confirmToken()
 })
@@ -190,14 +188,14 @@ describe('安全响应头（spec §7.5）', () => {
   })
 
   it('fail-closed 的 503 也带安全头（不因为报错就掉防护）', async () => {
-    const saved = SECRETS.SESSION_SECRET
-    delete (env as unknown as Record<string, unknown>).SESSION_SECRET
+    const saved = (env as unknown as Record<string, unknown>).TOKEN_PASSPHRASE
+    delete (env as unknown as Record<string, unknown>).TOKEN_PASSPHRASE
     try {
       const res = await SELF.fetch('https://cf-hub.test/zones')
       expect(res.status).toBe(503)
       expectSecurityHeaders(res)
     } finally {
-      ;(env as unknown as Record<string, unknown>).SESSION_SECRET = saved
+      ;(env as unknown as Record<string, unknown>).TOKEN_PASSPHRASE = saved
     }
   })
 

@@ -131,6 +131,13 @@ export interface LoginRouteOptions {
   sessionSecret: string
   /** D1 绑定。 */
   db: D1Database
+  /**
+   * 首次运行是否已完成（spec §7.2）。
+   *
+   * 未完成时 `GET /login` 302 到 `/setup`：管理员尚不存在，登录页无意义，
+   * 把用户引向向导（否则首次部署锁死在登录页）。
+   */
+  isSetupComplete: () => Promise<boolean>
 }
 
 /**
@@ -139,10 +146,14 @@ export interface LoginRouteOptions {
  * 依赖经参数注入（不读 env）：fail-closed 由 `index.ts` 的 `loadConfig` 保证。
  */
 export function loginRoute(options: LoginRouteOptions): Hono<{ Bindings: Env; Variables: Variables }> {
-  const { kv, adminUsername, adminPasswordHash, sessionSecret, db } = options
+  const { kv, adminUsername, adminPasswordHash, sessionSecret, db, isSetupComplete } = options
   const app = new Hono<{ Bindings: Env; Variables: Variables }>()
 
-  app.get('/login', (c) => c.html(loginPage()))
+  app.get('/login', async (c) => {
+    // 未完成首次运行：管理员尚不存在，登录页无意义，引向 /setup（否则首次部署锁死）。
+    if (!(await isSetupComplete())) return c.redirect('/setup')
+    return c.html(loginPage())
+  })
 
   app.post('/login', async (c) => {
     const ip = clientIp(c)

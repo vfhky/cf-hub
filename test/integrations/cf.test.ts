@@ -18,7 +18,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { createMemoryDb, type MemoryDb } from '../helpers/memory-db'
 import { exec, query } from '../../src/db/client'
-import { importKey, encryptToken, DecryptError } from '../../src/crypto/token'
+import { deriveKey, generateEncKeySalt, encryptToken, DecryptError } from '../../src/crypto/token'
 import { cfRequest, CF_API_BASE, type CfRequestInit } from '../../src/integrations/cf/client'
 import { classifyError, CfError, cfErrorFromResponse, isCfFailure } from '../../src/integrations/cf/errors'
 
@@ -67,7 +67,7 @@ beforeEach(async () => {
   db.defineSchema()
   await exec(db, 'DELETE FROM audit')
 
-  key = await importKey('k'.repeat(32))
+  key = await deriveKey('correct horse battery staple', generateEncKeySalt())
   const sealed = await encryptToken(key, ROW_ID, PLAINTEXT)
   cipher = sealed.cipher
   // 预置账号行（密文 + nonce，库里无明文）。
@@ -232,7 +232,7 @@ describe('cfRequest：解密 Token → 发请求 → 即弃（spec §7.2、A1）
 
   it('解密失败不降级、不跳过：抛 DecryptError、零网络请求、记 token.decrypt_failed 审计', async () => {
     // 换一个加密密钥：AAD 对得上，但密钥不符 → GCM 标签校验失败 → 解密失败。
-    const otherKey = await importKey('x'.repeat(32))
+    const otherKey = await deriveKey('wrong passphrase', generateEncKeySalt())
 
     await expect(
       cfRequest(db, otherKey, { rowId: ROW_ID, accountId: ACCOUNT_ID }, '/zones'),

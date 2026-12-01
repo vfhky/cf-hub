@@ -22,8 +22,8 @@
 import { describe, it, expect, beforeEach, inject } from 'vitest'
 import { SELF, env, applyD1Migrations } from 'cloudflare:test'
 import { exec, query } from '../../src/db/client'
-import { generateSalt, hashPassword } from '../../src/crypto/password'
 import { RATE_LIMIT_MAX_FAILURES, rateLimitKey } from '../../src/auth/login'
+import { seedSetup, clearMeta } from '../helpers/seed'
 import type { TestMigration } from '../global-setup'
 
 const migrations = inject('migrations')
@@ -31,17 +31,14 @@ const migrations = inject('migrations')
 /** 假配置：全部是测试占位值，不是真实密钥，也不进错误链。 */
 const USERNAME = 'admin'
 const PASSWORD = 'correct horse battery staple'
-const SESSION_SECRET = 'test-session-secret-32-bytes-long'
-/** `TOKEN_ENC_KEY` 必须恰好 32 字节（`loadConfig` 会校验），故占位值也取 32 字符。 */
-const TOKEN_ENC_KEY = 'test-token-enc-key-32-bytes-0000'
+const TOKEN_PASSPHRASE = 'test-passphrase'
 const IP = '203.0.113.7'
 
 /** 绝不能出现在任何响应体里的敏感值。 */
 const FORBIDDEN_IN_BODY = [
   PASSWORD,
   USERNAME,
-  SESSION_SECRET,
-  TOKEN_ENC_KEY,
+  TOKEN_PASSPHRASE,
   '__Host-', // 401/429 不得签发 Cookie
   'pbkdf2', // hash 方案名不得外泄
 ]
@@ -51,11 +48,14 @@ beforeEach(async () => {
   await exec(env.DB, 'DELETE FROM sessions')
   await exec(env.DB, 'DELETE FROM accounts')
 
+  // login project 注入了 TOKEN_PASSPHRASE；播种五行 meta（管理员凭据/会话密钥/盐/校验值）。
+  await clearMeta(env.DB)
+  await seedSetup(env.DB, { username: USERNAME, password: PASSWORD, passphrase: TOKEN_PASSPHRASE })
+
   // 清空限流计数（KV 跨用例持久，不清会串扰）。
   const kv = (env as unknown as Record<string, { list(): Promise<{ keys: { name: string }[] }>; delete(name: string): Promise<void> }>).RATE_LIMIT
   for (const k of (await kv.list()).keys) await kv.delete(k.name)
 
-  const passwordHash = await hashPassword(PASSWORD, generateSalt())
   await exec(
     env.DB,
     `INSERT INTO accounts (id, name, cf_account_id, token_cipher, nonce)
@@ -66,9 +66,6 @@ beforeEach(async () => {
     'cipher-placeholder',
     'nonce-placeholder',
   )
-
-  // 把现算的 hash 写进注入的 ADMIN_PASSWORD_HASH 绑定（env 是同一份对象）。
-  ;(env as unknown as Record<string, unknown>).ADMIN_PASSWORD_HASH = passwordHash
 })
 
 interface SessionRow {
