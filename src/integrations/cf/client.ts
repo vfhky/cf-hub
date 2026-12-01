@@ -35,11 +35,17 @@ interface AccountRow {
   token_cipher: string
 }
 
-/** 调用方给的账号定位信息。`rowId` 是 D1 行 id（AAD 绑定它），`accountId` 只用于审计。 */
+/**
+ * 调用方给的账号定位信息。
+ *
+ * **两种 id 各司其职**（Task 15 修复的缺陷）：`rowId` 是 D1 行 id，取密文与解密 AAD
+ * 用它；`accountId` 是 `accounts.cf_account_id`，只用于审计。CF API 路径由调用方拼，
+ * 拼的必须是 `accountId`——用 `rowId` 拼会让每个调用都打到不存在的账号。
+ */
 export interface CfAccountRef {
-  /** `accounts.id`（解密 AAD）。 */
+  /** `accounts.id`（取密文、解密 AAD）。 */
   rowId: string
-  /** 账号展示 id（审计 `account` 列）。 */
+  /** `accounts.cf_account_id`（CF 路径段、审计 `account` 列）。 */
   accountId: string
 }
 
