@@ -1,0 +1,89 @@
+/**
+ * 模块契约（spec §8；plan Task 8）。
+ *
+ * 新增一类资源 = 新增一个模块目录（`src/modules/<id>/manifest.ts`），在
+ * `registry.ts` 里编译期登记。C5：Workers 无法动态加载代码，所以没有运行时
+ * 插件系统——本文件只有类型，没有注册函数。
+ *
+ * `requiresScopes` 是**声明**不是探测（spec §8）：`GET /user/tokens/verify` 不返回
+ * scopes，读它还要用户级 `API Tokens Read`，账号级凭据拿不到。运行时按账号实际
+ * 调用结果推断（403/9109 → `missing_scope`），首次成功调用清除标记。
+ *
+ * 约定：manifest 必须是**纯数据**（可 JSON 序列化）。路由实现、D1 句柄、Token
+ * 一律不进 manifest，由 `index.ts` 在挂载时注入依赖。
+ */
+
+import type { Handler } from 'hono'
+import type { Env as WorkerEnv, Variables } from '../index'
+import type { Config } from '../config'
+
+/**
+ * 本 Worker 的 Hono 环境泛型。
+ *
+ * `index.ts` 里是 `new Hono<{ Bindings: Env; Variables: Variables }>()`，这里保持
+ * 同一形状，故模块 handler 与 `app.route()` 挂载时类型相容。
+ */
+export type ModuleHonoEnv = { Bindings: WorkerEnv; Variables: Variables }
+
+/**
+ * Hono 路由处理函数。
+ *
+ * 直接复用 Hono 的 `Handler`，环境泛型与 `index.ts` 的 Hono 实例一致，故
+ * `c.get('config')` 是已校验过的 `Config`、`c.env` 是本 Worker 的绑定。路径/输入
+ * 泛型放开为 `any`：模块只声明 `method`/`path` 字符串，具体路径类型由挂载时的
+ * Hono 实例推导。
+ */
+export type RouteHandler = Handler<ModuleHonoEnv, any, any>
+
+/**
+ * 一条路由声明。
+ *
+ * 只声明方法与路径，handler 由模块自己带（纯函数，依赖经参数注入）。`path` 是
+ * 相对模块挂载点的路径（如 `/zones/:id/delete`）。
+ */
+export interface RouteDef {
+  /** HTTP 方法（大写）。 */
+  method: 'GET' | 'POST'
+  /** 相对模块挂载点的路径。 */
+  path: string
+  /** 处理函数。写操作内部必须走 `MutationService`（spec §9）。 */
+  handler: RouteHandler
+}
+
+/**
+ * 同步任务声明（spec §10、§10.1）。
+ *
+ * `run` 由 `sync/runner.ts` 在 `ctx.waitUntil()` 或 Cron 里调用，受 subrequest
+ * 预算约束；耗尽则标 `partial` 并留游标，下轮续跑。
+ */
+export interface SyncTaskDef {
+  /** 任务标识，对应 `sync_runs.task` 与游标键。 */
+  taskId: string
+  /** 同步执行体。 */
+  run: () => Promise<void>
+}
+
+/**
+ * 模块清单（spec §8）。
+ *
+ * 纯声明：模块声明自己需要什么权限、有哪些路由与同步任务、会写哪些审计事件。
+ * 二次确认与审计因此结构上无法被单个模块绕过（spec §9）。
+ */
+export interface ModuleManifest {
+  /** 模块标识：`"zone" | "workers-domain" | "tokenvault"`。 */
+  id: string
+  /** 该模块需要的 CF 权限（声明用，非探测用）。 */
+  requiresScopes: string[]
+  /** 路由清单。 */
+  routes: RouteDef[]
+  /** 同步任务（可选）。 */
+  sync?: SyncTaskDef
+  /** 该模块会写入的审计事件名。 */
+  auditEvents: string[]
+}
+
+/** 挂载模块时注入的依赖（模块不读 env，依赖由 `index.ts` 传入）。 */
+export interface ModuleDeps {
+  db: D1Database
+  config: Config
+}
