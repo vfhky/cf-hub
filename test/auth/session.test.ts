@@ -407,6 +407,30 @@ describe('session: 滑动续期', () => {
     expect((await sessionRow(jti))!.revoked).toBe(1)
   })
 
+  it('空 secret 续期：抛 SessionError，且旧会话行仍在、仍有效（先签后写）', async () => {
+    const { cookie, jti } = await issueSession(env.DB, 'admin', SECRET)
+    const payload = decodePayload(cookie)
+
+    // 把这一行改成"1 小时后过期"，让 maybeRefresh 真的走到续期分支。
+    const now = Math.floor(Date.now() / 1000)
+    const soon = new Date((now + 3600) * 1000).toISOString()
+    await exec(env.DB, 'UPDATE sessions SET expires_at = ? WHERE jti = ?', soon, jti)
+    const stale: SessionPayload = { ...payload, iat: now, exp: now + 3600 }
+    const staleCookie = await signForTest(stale)
+
+    // 空 secret → 签名先失败，抛 SessionError（消息不含载荷）。
+    const err = await maybeRefresh(env.DB, stale, '').catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(SessionError)
+    expect((err as Error).message).not.toContain('admin')
+
+    // 关键：旧行没被删、也没插入孤儿新行——旧会话依然有效。
+    const rows = await query<{ jti: string }>(env.DB, 'SELECT jti FROM sessions')
+    expect(rows.map((r) => r.jti)).toEqual([jti])
+    expect((await sessionRow(jti))!.revoked).toBe(0)
+    expect((await sessionRow(jti))!.ver).toBe(1)
+    expect(await verifySession(env.DB, staleCookie, SECRET)).not.toBeNull()
+  })
+
   it('错误路径不含载荷/Cookie 内容（不进错误链）', async () => {
     const { cookie } = await issueSession(env.DB, 'admin', SECRET)
     const payload = decodePayload(cookie)

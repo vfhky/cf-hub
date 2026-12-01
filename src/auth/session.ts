@@ -294,6 +294,9 @@ export async function maybeRefresh(
     jti: newJti(),
     ver: row.ver + 1,
   }
+  // 先签一次确认 secret 可用，再动 D1：签名失败就高声失败（SessionError），
+  // 此时旧行仍在、旧会话仍有效——绝不"删了旧行才发现在签名"。
+  await signSession(next, secret)
   await exec(
     db,
     `INSERT INTO sessions (jti, sub, issued_at, expires_at, revoked, ver)
@@ -306,11 +309,5 @@ export async function maybeRefresh(
   )
   // 旧行删除：旧 Cookie 立即失效（与吊销同一效果，且不留垃圾行）。
   await exec(db, 'DELETE FROM sessions WHERE jti = ?', payload.jti)
-
-  // 先签一次确认 secret 可用：签名失败就高声失败（SessionError），
-  // 绝不返回一个签不出来、客户端拿不到的载荷（不降级）。
-  await signSession(next, secret).catch(() => {
-    throw new SessionError()
-  })
   return next
 }
