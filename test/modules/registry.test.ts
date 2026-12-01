@@ -11,13 +11,32 @@
  * - manifest 是纯声明：不含 D1 句柄、Token、路由闭包，可安全 JSON 序列化。
  *
  * 本任务只落契约与注册机制（注册表初始为空）；zone / workers-domain 由 Task 12/13
- * 各自登记。因此 `getModule` 的正向用例在注册表非空时才跑——用 `it.fails` 表达
- * "当前契约下必然抛 UnknownModuleError"，Task 12 落地后该用例自然翻红，提醒同步
- * 更新为 `getModule('zone')`。这样本任务不提前实现后续任务的 manifest。
+ * 各自登记。`getModule` 的正向路径用**测试夹具** manifest 覆盖（见 "getModule 查表"
+ * 一节）：夹具是测试自建的假模块，不占用 'zone' 之类真实 id，故不抢 Task 12/13。
  */
 import { describe, it, expect } from 'vitest'
-import { registry, getModule, UnknownModuleError } from '../../src/modules/registry'
+import {
+  registry,
+  getModule,
+  findModule,
+  UnknownModuleError,
+} from '../../src/modules/registry'
 import type { ModuleManifest, RouteDef, SyncTaskDef } from '../../src/modules/types'
+
+/**
+ * 测试夹具模块：只在本文件里存在，绝不进 `registry`（那是编译期常量）。
+ *
+ * 用一个不可能撞车的 id（`__fixture__`），Task 12/13 的真实模块 id 是
+ * 'zone' / 'workers-domain'，不会冲突。
+ */
+const fixtureManifest: ModuleManifest = {
+  id: '__fixture__',
+  requiresScopes: ['Zone:Read'],
+  routes: [
+    { method: 'GET', path: '/fixture', handler: () => new Response('fixture') },
+  ],
+  auditEvents: ['fixture.read'],
+}
 
 describe('模块契约：ModuleManifest / RouteDef / SyncTaskDef', () => {
   it('registry 是编译期常量数组（C5：无运行时注册入口）', () => {
@@ -89,5 +108,24 @@ describe('registry 编译期注册（C5）', () => {
 
   it.fails('manifest 声明 requiresScopes', () => {
     expect(getModule('zone').requiresScopes).toContain('Zone:Write')
+  })
+})
+
+/**
+ * 正向路径用夹具覆盖。`registry` 是编译期 `const`，测试里塞不进去；而 `getModule`
+ * 把"查表"这段委托给可注入的 `findModule`，所以这里直接对**真实实现**喂一个含夹具
+ * 的数组——走的是生产同一份代码，不是测试自己复刻一遍查表。
+ *
+ * 夹具 id 是 `__fixture__`，不碰 'zone' / 'workers-domain'，不抢 Task 12/13。
+ */
+describe('getModule 查表（正向路径，夹具）', () => {
+  it('findModule 在含夹具的注册表里查到该 manifest', () => {
+    const modules = [fixtureManifest] as unknown as readonly ModuleManifest[]
+    expect(findModule(modules, '__fixture__')).toBe(fixtureManifest)
+  })
+
+  it('getModule 对未注册 id 抛错（真实 registry 不含夹具）', () => {
+    expect(() => getModule('__fixture__')).toThrow(UnknownModuleError)
+    expect(registry.map((m) => m.id)).not.toContain('__fixture__')
   })
 })
