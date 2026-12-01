@@ -79,7 +79,12 @@ export interface SyncTaskDef {
 /** 同步工作项：`key` 用于诊断/可读性，`run` 内部自行扣减预算。 */
 export interface SyncWorkItem {
   key: string
-  run: () => Promise<void>
+  /**
+   * 执行体。runner 会把本轮 `Budget` 传进来（C1：预算是显式受控资源，工作项必须
+   * 自己 `consume(n)`，否则 SUBREQUEST_BUDGET 形同虚设）。无参实现仍兼容——不需要
+   * 打 CF 的工作项可以忽略这个参数。
+   */
+  run: (budget: import('../services/budget').Budget) => Promise<void>
 }
 
 /**

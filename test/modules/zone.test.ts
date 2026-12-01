@@ -24,6 +24,8 @@ import { SELF, env, applyD1Migrations } from 'cloudflare:test'
 import { exec, query } from '../../src/db/client'
 import { importKey, encryptToken } from '../../src/crypto/token'
 import { issueSession } from '../../src/auth/session'
+import { Budget } from '../../src/services/budget'
+import { runSync } from '../../src/sync/runner'
 import { zoneManifest, ZONE_SYNC_TASK_ID } from '../../src/modules/zone/manifest'
 import { syncZones, setZoneSyncRuntime } from '../../src/modules/zone/sync'
 import { registry, getModule } from '../../src/modules/registry'
@@ -368,6 +370,51 @@ describe('POST /zones：建 zone 走 MutationService（spec §9、A3）', () => 
     expect(acct?.scopes_probed_at).not.toBeNull()
   })
 
+  it('建 zone 成功 → 清除该账号的 missing 标记（spec §8 首次成功即清除）', async () => {
+    // 预置"缺权限"标记，模拟之前 403 过、现在 Token 修好了。
+    await exec(
+      env.DB,
+      'UPDATE accounts SET scopes = ?, scopes_probed_at = ? WHERE id = ?',
+      'missing:Zone:Write',
+      new Date().toISOString(),
+      ACCT_A,
+    )
+    nextCfResponse = () =>
+      jsonResponse({ success: true, result: { id: 'zone_new', name: 'new.example.com', status: 'pending', name_servers: ['ns1.new.net'] } })
+    createForm = await confirmToken('new.example.com')
+    const res = await postWithFormCookie(
+      '/zones',
+      new URLSearchParams({ name: 'new.example.com', account: ACCT_A, confirm_token: createForm.token }),
+    )
+    expect(res.status).toBe(200)
+    const acct = await accountRow(ACCT_A)
+    expect(acct?.scopes).toBeNull()
+    expect(acct?.scopes_probed_at).not.toBeNull()
+  })
+
+  it('A3：建 zone 成功时记账与变更一起落地（同事务，要么都写要么都不写）', async () => {
+    // 真 D1 无法注入 batch 失败，故断言的是"成功路径下二者一致落地"——
+    // 记账语句在 MutationOutcome.statements 里，与变更同 batch。
+    await exec(
+      env.DB,
+      'UPDATE accounts SET scopes = ?, scopes_probed_at = ? WHERE id = ?',
+      'missing:Zone:Write',
+      new Date().toISOString(),
+      ACCT_A,
+    )
+    nextCfResponse = () =>
+      jsonResponse({ success: true, result: { id: 'zone_new', name: 'new.example.com', status: 'pending', name_servers: ['ns1.new.net'] } })
+    createForm = await confirmToken('new.example.com')
+    await postWithFormCookie(
+      '/zones',
+      new URLSearchParams({ name: 'new.example.com', account: ACCT_A, confirm_token: createForm.token }),
+    )
+    const acct = await accountRow(ACCT_A)
+    const zones = await zoneRows()
+    expect(zones.map((z) => z.zone_id)).toContain('zone_new')
+    expect(acct?.scopes).toBeNull()
+  })
+
   it('响应体不含 Token 明文/密文/nonce/secret（A1）', async () => {
     nextCfResponse = () =>
       jsonResponse({ success: true, result: { id: 'zone_new', name: 'new.example.com', status: 'pending', name_servers: ['ns1.new.net'] } })
@@ -402,9 +449,10 @@ describe('POST /zones/:id/pause 与 /delete：改与删（spec §2、§9）', ()
     expect((await zoneRows()).find((r) => r.zone_id === 'zone_a')?.status).toBe('active')
   })
 
-  it('暂停成功 → CF PATCH 后本地状态改 paused，并记审计', async () => {
+  it('暂停成功（提交行表单里渲染的 token）→ CF PATCH 后本地状态改 paused，并记审计', async () => {
     nextCfResponse = () => jsonResponse({ success: true, result: { id: 'zone_a', status: 'paused' } })
-    createForm = await confirmToken('zone_a')
+    // 关键：用**行表单里实际渲染的** token（不是建表单的），复现真实 UI 路径。
+    createForm = await rowConfirm('a.example.com')
     const res = await postWithFormCookie(
       '/zones/zone_a/pause',
       new URLSearchParams({ confirm_token: createForm.token }),
@@ -422,9 +470,9 @@ describe('POST /zones/:id/pause 与 /delete：改与删（spec §2、§9）', ()
     expect(await zoneRows()).toHaveLength(2)
   })
 
-  it('删除成功 → CF DELETE 后本地行消失，并记审计', async () => {
+  it('删除成功（提交行表单里渲染的 token）→ CF DELETE 后本地行消失，并记审计', async () => {
     nextCfResponse = () => jsonResponse({ success: true, result: { id: 'zone_a' } })
-    createForm = await confirmToken('zone_a')
+    createForm = await rowConfirm('a.example.com')
     const res = await postWithFormCookie(
       '/zones/zone_a/delete',
       new URLSearchParams({ confirm_token: createForm.token }),
@@ -458,7 +506,7 @@ describe('syncZones：同步任务（spec §8、§10）', () => {
         ],
       })
     const work = await syncZones.work!()
-    await work[0]!.run()
+    await work[0]!.run(new Budget(50))
     const rows = await zoneRows()
     expect(rows.find((r) => r.zone_id === 'zone_a')?.synced_at).not.toBeNull()
     // 首次成功调用清除"缺权限"标记（这里是本来就无标记，保持 null）。
@@ -468,7 +516,7 @@ describe('syncZones：同步任务（spec §8、§10）', () => {
   it('403/9109 按 missing_scope 记账到 accounts 并缓存，UI 可读', async () => {
     nextCfResponse = () => jsonResponse({ success: false, errors: [{ code: 9109 }] }, 403)
     const work = await syncZones.work!()
-    await work[0]!.run()
+    await work[0]!.run(new Budget(50))
     const acct = await accountRow(ACCT_A)
     expect(acct?.scopes).toContain('missing:Zone:Write')
     expect(acct?.scopes_probed_at).not.toBeNull()
@@ -481,7 +529,7 @@ describe('syncZones：同步任务（spec §8、§10）', () => {
     await exec(env.DB, 'UPDATE accounts SET scopes = ?, scopes_probed_at = ? WHERE id = ?', 'missing:Zone:Write', new Date().toISOString(), ACCT_A)
     nextCfResponse = () => jsonResponse({ success: true, result: [] })
     const work = await syncZones.work!()
-    await work[0]!.run()
+    await work[0]!.run(new Budget(50))
     const acct = await accountRow(ACCT_A)
     expect(acct?.scopes).toBeNull()
     expect(acct?.scopes_probed_at).not.toBeNull()
@@ -489,6 +537,56 @@ describe('syncZones：同步任务（spec §8、§10）', () => {
 
   it('已注册进 manifest，Cron 派发能扫到（taskId 与 sync_runs.task 对应）', () => {
     expect(zoneManifest.sync?.taskId).toBe('syncZones')
+  })
+
+  it('预算耗尽：runner 传 Budget，工作项 consume(1)，耗尽即 partial 留游标', async () => {
+    nextCfResponse = () => jsonResponse({ success: true, result: [] })
+    const work = await syncZones.work!()
+    expect(work).toHaveLength(2)
+    // 预算 1：第 1 项 consume(1) 后耗尽 → partial，游标停在 1，第 2 项不执行。
+    const result = await runSync(env.DB, fakeCtx(), {
+      taskId: ZONE_SYNC_TASK_ID,
+      runId: 'run_budget_zone',
+      budget: new Budget(1),
+      work,
+    })
+    expect(result.status).toBe('partial')
+    expect(result.processed).toBe(1)
+    const rows = await query<{ id: string; status: string; cursor: string | null }>(
+      env.DB,
+      'SELECT id, status, cursor FROM sync_runs WHERE id = ?',
+      'run_budget_zone',
+    )
+    expect(rows[0]?.status).toBe('partial')
+    expect(rows[0]?.cursor).toBe('1')
+    // 只打了一个账号的 CF 请求。
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('Cron 冷启动：不依赖 beforeEach 注入，runScheduled 自己注入运行时并跑完', async () => {
+    // 模拟冷 isolate：把注入的运行时清掉（用 db 指向空库也能证明"没注入就啥都不做"）。
+    setZoneSyncRuntime(undefined as unknown as { db: D1Database; key: CryptoKey })
+    nextCfResponse = () => jsonResponse({ success: true, result: [] })
+    await exec(
+      env.DB,
+      `INSERT INTO sync_runs (id, task, status, cursor, started_at, finished_at)
+       VALUES (?, ?, ?, ?, ?, NULL)`,
+      'run-cron-cold',
+      ZONE_SYNC_TASK_ID,
+      'partial',
+      '0',
+      new Date().toISOString(),
+    )
+    const { runScheduled } = await import('../../src/index')
+    await runScheduled(env, fakeCtx())
+    const rows = await query<{ id: string; status: string }>(
+      env.DB,
+      'SELECT id, status FROM sync_runs WHERE id = ?',
+      'run-cron-cold',
+    )
+    expect(rows[0]?.status).toBe('ok')
+    // 真的打了 CF（两个账号各一次），不是空跑。
+    expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 
   it('Cron 端到端：partial 行 + 真实注册表 → 续跑并落 ok', async () => {
@@ -554,13 +652,34 @@ async function confirmToken(_name: string): Promise<{ token: string; cookie: str
   const res = await get('/zones', { auth: true })
   const html = await res.text()
   // 建 Zone 表单的 token 在 action="/zones" 的表单里；页面另有每行暂停/删除的
-  // 一次性 token，故这里锚定建表单，避免取错。
+  // 表单，故这里锚定建表单，避免取错。
   const createFormHtml = /<form method="post" action="\/zones">([\s\S]*?)<\/form>/.exec(html)?.[1] ?? ''
   const match = /name="confirm_token" value="([^"]+)"/.exec(createFormHtml)
   const setCookie = res.headers.get('set-cookie') ?? ''
   const cookieMatch = /cfhub-confirm=([^;]+)/.exec(setCookie)
   if (match === null || cookieMatch === null) {
     throw new Error('页面未渲染二次确认 token / 未下发 cfhub-confirm Cookie')
+  }
+  return { token: match[1]!, cookie: `cfhub-confirm=${cookieMatch[1]!}` }
+}
+
+/**
+ * 从页面**某一行**（zone 名定位）的暂停/删除表单里取 token + Cookie。
+ *
+ * 与 `confirmToken` 分开是刻意的：评审 Critical 1 的回归点就是"行表单的 token
+ * 必须真能提交成功"，故这里必须读行内渲染出的那个值，而不是复用建表单的。
+ */
+async function rowConfirm(
+  zoneName: string,
+): Promise<{ token: string; cookie: string }> {
+  const res = await get('/zones', { auth: true })
+  const html = await res.text()
+  const rowHtml = html.split('<tr>').find((chunk) => chunk.includes(zoneName)) ?? ''
+  const match = /name="confirm_token" value="([^"]+)"/.exec(rowHtml)
+  const setCookie = res.headers.get('set-cookie') ?? ''
+  const cookieMatch = /cfhub-confirm=([^;]+)/.exec(setCookie)
+  if (match === null || cookieMatch === null) {
+    throw new Error(`未找到 ${zoneName} 行的二次确认 token / Cookie`)
   }
   return { token: match[1]!, cookie: `cfhub-confirm=${cookieMatch[1]!}` }
 }

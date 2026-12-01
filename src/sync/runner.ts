@@ -118,7 +118,9 @@ export async function runSync(
         status = 'partial'
         break
       }
-      await options.work[i]!.run()
+      // 预算传给工作项：C1 要求每项自己 consume（打了几次 CF 就扣几次），
+      // runner 不替它扣——不同工作项的 subrequest 数不同，只有工作项自己知道。
+      await options.work[i]!.run(options.budget)
       processed += 1
       cursor = i + 1
     }

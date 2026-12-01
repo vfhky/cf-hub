@@ -10,10 +10,10 @@
  *
  * 约定：本文件**只读 accounts / zones**（`query` / `exec`），写操作一律经
  * `runMutation`（spec §9、A3）。这里的 `exec` 只用于同步任务的记账（同步不是用户
- * 变更，无二次确认可走，且必须与 CF 调用同一步完成）。
+ * 变更，无二次确认可走，且必须与 CF 调用同一步完成）；变更路径用
+ * `scopeUpdateStatement` 产出语句交给管线事务。
  */
 
-import { exec } from '../../db/client'
 import type { CfErrorKind } from '../../integrations/cf/errors'
 
 /** 本模块声明需要的 CF 权限（与 manifest 的 `requiresScopes` 一致）。 */
@@ -37,15 +37,61 @@ export function parseScopes(raw: string | null): string[] {
 }
 
 /**
- * 把一次 CF 调用结果记账到 `accounts`。
+ * 算出记账后的 `scopes` 值（纯函数，便于测试与复用）。
  *
- * - `missing_scope`：把本模块声明的权限并入 `missing:<权限>` 列表（去重），刷新
- *   `scopes_probed_at`。**只记账不写 zones**——缺权限的账号本轮跳过。
- * - 其它失败（`rate_limited` / `other`）：不动 scopes 标记（不是权限问题，记成缺
- *   权限会误导用户去改 Token），只刷新探测时间。
- * - 成功：清除本模块声明的权限的 `missing:` 标记（首次成功即恢复），刷新探测时间。
+ * - `missing_scope`：把本模块声明的权限并入 `missing:<权限>` 列表（去重）。
+ * - 其它失败（`rate_limited` / `other`）：权限标记原样保留（不是权限问题，记成缺
+ *   权限会误导用户去改 Token）。
+ * - 成功：清除本模块声明的权限的 `missing:` 标记（首次成功即恢复，spec §8）。
  *
- * @param probedAt 探测时间（ISO-8601），由调用方给定以便与同步时间一致。
+ * 只动本模块声明的权限的标记：别的模块（Task 13）记的 missing 不归本模块管。
+ */
+export function computeScopes(current: string | null, kind: CfErrorKind | 'ok'): string | null {
+  const entries = parseScopes(current)
+  const mine = new Set(REQUIRED_SCOPES.map((s) => missingScopeEntry(s)))
+  let next: string[]
+  if (kind === 'missing_scope') {
+    next = [...entries.filter((s) => !mine.has(s)), ...mine]
+  } else if (kind === 'ok') {
+    next = entries.filter((s) => !mine.has(s))
+  } else {
+    next = entries
+  }
+  return next.length === 0 ? null : next.join(',')
+}
+
+/**
+ * 产出 `accounts` 的能力记账 UPDATE 语句（未执行），供**变更管线**用。
+ *
+ * 变更路径（建/暂停/删）必须走 `runMutation`：本函数只 SELECT 当前值（读，允许）
+ * 并返回一条待执行的 UPDATE，调用方把它放进 `MutationOutcome.statements`，于是
+ * 记账与变更、审计在**同一个 D1 事务**里提交（A3：模块不自行写 D1）。若 CF 成功
+ * 但事务回滚，这条记账也一并回滚——不会出现"变更没落地但标记被改了"。
+ *
+ * @param probedAt 探测时间（ISO-8601），由调用方给定。
+ */
+export async function scopeUpdateStatement(
+  db: D1Database,
+  accountRowId: string,
+  kind: CfErrorKind | 'ok',
+  probedAt: string,
+): Promise<D1PreparedStatement> {
+  const rows = await db
+    .prepare('SELECT scopes FROM accounts WHERE id = ?')
+    .bind(accountRowId)
+    .all<{ scopes: string | null }>()
+  const next = computeScopes(rows.results[0]?.scopes ?? null, kind)
+  return db
+    .prepare('UPDATE accounts SET scopes = ?, scopes_probed_at = ? WHERE id = ?')
+    .bind(next, probedAt, accountRowId)
+}
+
+/**
+ * 把一次 CF 调用结果记账到 `accounts`（自动提交）。
+ *
+ * **只给同步任务用**：同步不是用户变更，没有二次确认可走，记账必须与 CF 调用
+ * 同一步完成。变更路径（建/暂停/删）改用 `scopeUpdateStatement`，把语句交给
+ * `runMutation` 的事务（A3）。
  */
 export async function recordScopeResult(
   db: D1Database,
@@ -53,29 +99,8 @@ export async function recordScopeResult(
   kind: CfErrorKind | 'ok',
   probedAt: string,
 ): Promise<void> {
-  const rows = await db
-    .prepare('SELECT scopes FROM accounts WHERE id = ?')
-    .bind(accountRowId)
-    .all<{ scopes: string | null }>()
-  const current = parseScopes(rows.results[0]?.scopes ?? null)
-  // 只清本模块声明的权限的标记：别的模块（Task 13）记的 missing 不归本模块管。
-  const mine = new Set(REQUIRED_SCOPES.map((s) => missingScopeEntry(s)))
-  let next: string[]
-  if (kind === 'missing_scope') {
-    next = [...current.filter((s) => !mine.has(s)), ...mine]
-  } else if (kind === 'ok') {
-    next = current.filter((s) => !mine.has(s))
-  } else {
-    // 限流/其它错误：权限标记原样保留，只刷新探测时间。
-    next = current
-  }
-  await exec(
-    db,
-    'UPDATE accounts SET scopes = ?, scopes_probed_at = ? WHERE id = ?',
-    next.length === 0 ? null : next.join(','),
-    probedAt,
-    accountRowId,
-  )
+  const stmt = await scopeUpdateStatement(db, accountRowId, kind, probedAt)
+  await stmt.run()
 }
 
 /** CF 响应里本模块关心的一个 zone。 */

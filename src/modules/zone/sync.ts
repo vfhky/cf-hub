@@ -2,8 +2,9 @@
  * Zone 同步任务（spec §8、§10、§10.1；plan Task 12）。
  *
  * `work()` 返回**完整**工作项列表：每个账号一项。runner 按游标从 `work[cursor]`
- * 起逐项执行、逐项扣预算、耗尽标 `partial` 留游标（Task 10）——本文件**不自行
- * 按游标切片**，也不自行扣预算（双重跳过/双重扣减都是 bug）。
+ * 起逐项执行、耗尽标 `partial` 留游标（Task 10）——本文件**不自行按游标切片**
+ * （双重跳过是 bug），但**必须自己扣预算**（C1：打一次 CF 就 `consume(1)`，
+ * runner 把 `Budget` 传进 `run`，不替工作项扣）。
  *
  * 每个工作项做三件事：
  * 1. `cfRequest` 拉该账号的 zone 列表（一次 subrequest）；
@@ -23,6 +24,7 @@ import { cfRequest } from '../../integrations/cf/client'
 import { cfErrorFromResponse, isCfFailure } from '../../integrations/cf/errors'
 import { query, exec } from '../../db/client'
 import { writeAudit } from '../../services/audit'
+import type { Budget } from '../../services/budget'
 import type { SyncTaskDef, SyncWorkItem } from '../types'
 import { joinNs, parseZones, recordScopeResult } from './shared'
 
@@ -43,7 +45,10 @@ async function syncAccountZones(
   key: CryptoKey,
   account: { rowId: string; accountId: string },
   now: string,
+  budget: Budget,
 ): Promise<void> {
+  // 一次 CF 列表调用 = 一个 subrequest（C1：显式扣减）。
+  budget.consume(1)
   const res = await cfRequest(db, key, account, `/zones?per_page=${ZONES_PER_PAGE}`)
 
   if (isCfFailure(res)) {
@@ -112,10 +117,17 @@ export const syncZones: SyncTaskDef = {
     const { db, key } = runtime
     const accounts = await query<AccountRow>(db, 'SELECT id FROM accounts')
     // 每个账号一个工作项；时间在该账号真正执行时取，与它的同步时间一致。
+    // `budget` 由 runner 传入，工作项内 `consume(1)`（C1）。
     return accounts.map((row) => ({
       key: row.id,
-      run: () =>
-        syncAccountZones(db, key, { rowId: row.id, accountId: row.id }, new Date().toISOString()),
+      run: (budget) =>
+        syncAccountZones(
+          db,
+          key,
+          { rowId: row.id, accountId: row.id },
+          new Date().toISOString(),
+          budget,
+        ),
     }))
   },
 }

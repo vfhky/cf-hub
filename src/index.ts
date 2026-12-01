@@ -111,6 +111,11 @@ export async function runScheduled(
     throw err
   }
 
+  // 同步任务的运行时（db/key）必须在这里注入：Cron 在冷 isolate 里起跑，
+  // `fetch` 那条路的 `setZoneSyncRuntime` 根本没执行过，否则 `work()` 会
+  // 因 runtime 为空返回 [] → 该行被标 ok 却什么都没做（评审 Important 3）。
+  setZoneSyncRuntime({ db: env.DB, key: await importKey(config.TOKEN_ENC_KEY) })
+
   const pending = await collectPendingSync(env.DB, modules)
   for (const task of pending) {
     await runSync(env.DB, ctx, {

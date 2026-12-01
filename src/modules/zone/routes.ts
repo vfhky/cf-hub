@@ -10,15 +10,18 @@
  * - `POST /:id/delete`：删。
  * - `POST /sync`：`ctx.waitUntil()` 起后台同步，立即返回"已排队"（spec §10.1）。
  *
- * 二次确认 token（spec §9）：GET 渲染表单时生成，其中**建 Zone 表单的 token 签进
- * 一个 HttpOnly Cookie**（`cfhub-confirm`）。POST 时管线比对"表单回传值"与"Cookie
- * 里的期望值"——攻击者跨站伪造表单拿不到 Cookie，故双提交成立。暂停/删除用每行独立
- * 的一次性 token（渲染时生成、随表单回传，不跨请求）。
+ * 二次确认 token（spec §9）：GET 渲染时生成**一个** token，同时写进每个表单
+ * （建 Zone 表单 + 每行的暂停/删除表单）与 HttpOnly Cookie（`cfhub-confirm`）。
+ * POST 时管线比对"表单回传值"与"Cookie 里的期望值"——攻击者跨站伪造表单拿不到
+ * Cookie，故双提交成立。**全页共用一个 token**是刻意的：每行一个 token 会与 Cookie
+ * 里的那一个不一致，导致行操作永远被拒（Task 12 评审 Critical 1）。
  *
  * 不变量：
  * - 写操作**只经 `runMutation`**，模块不自行写 D1（A3）：`apply` 只做 CF 调用并
- *   返回"要在同一事务里写的语句"，事务与审计由管线负责。
+ *   返回"要在同一事务里写的语句"（含能力记账的 UPDATE），事务与审计由管线负责。
  * - 二次确认不过 → 拒绝，**先于任何 CF 调用**（管线保证）。
+ * - CF 调用成功（含建/暂停/删）→ 清除该账号的 `missing:` 标记（spec §8 首次成功
+ *   即清除），且这条记账与变更同事务。
  * - 响应体不含 Token 明文/密文/nonce/配置值（A1）：CF 错误只出固定提示 + 权限名。
  * - 未登录由 `index.ts` 的 `authMiddleware` 拦在 `/zones` 前缀上（本模块不重复鉴权）。
  */
@@ -35,7 +38,7 @@ import { Budget } from '../../services/budget'
 import { runSync } from '../../sync/runner'
 import { importKey } from '../../crypto/token'
 import { dashboardPage, escapeHtml, type ZoneView } from '../../views/dashboard'
-import { capabilityNote, joinNs, parseZones, recordScopeResult } from './shared'
+import { capabilityNote, joinNs, parseZones, scopeUpdateStatement } from './shared'
 import { syncZones, ZONE_SYNC_TASK_ID } from './sync'
 
 /** 建 Zone 表单的二次确认 token 存放的 Cookie 名（HttpOnly，双提交的"期望值"侧）。 */
@@ -126,10 +129,15 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
 
     if (isCfFailure(res)) {
       const err = await cfErrorFromResponse(res)
-      // 缺权限：记账 + 缓存（UI 下次读 D1 即提示），审计由管线记 failed。
-      await recordScopeResult(ctx.db, account.rowId, err.kind, new Date().toISOString())
+      // 缺权限：记账语句进**同一事务**（A3），审计由管线记 failed。
+      const scopeStmt = await scopeUpdateStatement(
+        ctx.db,
+        account.rowId,
+        err.kind,
+        new Date().toISOString(),
+      )
       return {
-        statements: [],
+        statements: [scopeStmt],
         audit: { action: 'zone.create', target: null, result: 'failed' },
         cfSummary,
         html: failureHtml(err.kind),
@@ -140,6 +148,13 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
     const created = parseZones(await res.text())[0]
     const zoneId = created?.id ?? ''
     const assignedNs = joinNs(created?.name_servers)
+    // 成功即清除该账号的 missing 标记（spec §8），与变更同事务。
+    const scopeStmt = await scopeUpdateStatement(
+      ctx.db,
+      account.rowId,
+      'ok',
+      new Date().toISOString(),
+    )
     return {
       statements: [
         ctx.db
@@ -159,6 +174,7 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
             0,
             new Date().toISOString(),
           ),
+        scopeStmt,
       ],
       audit: { action: 'zone.create', target: zoneId, result: 'ok' },
       cfSummary,
@@ -186,15 +202,28 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
 
       if (isCfFailure(res)) {
         const err = await cfErrorFromResponse(res)
-        await recordScopeResult(ctx.db, account.rowId, err.kind, new Date().toISOString())
+        // 记账语句进同一事务（A3）。
+        const scopeStmt = await scopeUpdateStatement(
+          ctx.db,
+          account.rowId,
+          err.kind,
+          new Date().toISOString(),
+        )
         return {
-          statements: [],
+          statements: [scopeStmt],
           audit: { action, target: zoneId, result: 'failed' },
           cfSummary,
           html: failureHtml(err.kind),
         }
       }
 
+      // 成功即清除该账号的 missing 标记（spec §8），与变更同事务。
+      const scopeStmt = await scopeUpdateStatement(
+        ctx.db,
+        account.rowId,
+        'ok',
+        new Date().toISOString(),
+      )
       const statements =
         action === 'zone.pause'
           ? [
@@ -208,7 +237,7 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
                 .bind(account.accountId, zoneId),
             ]
       return {
-        statements,
+        statements: [...statements, scopeStmt],
         audit: { action, target: zoneId, result: 'ok' },
         cfSummary,
         html: `<div class="zone">${action === 'zone.pause' ? '已暂停' : '已删除'} ${escapeHtml(zoneId)}</div>`,
@@ -218,6 +247,9 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
 
   app.get('/', async (c) => {
     const [accounts, zones] = await Promise.all([loadAccounts(db), loadZones(db)])
+    // 全页共用一个二次确认 token：表单回传值与 Cookie 里的期望值一致（双提交）。
+    // 每行一个 token 会与 Cookie 不一致 → 行操作永远被拒（评审 Critical 1）。
+    const confirmToken = newConfirmToken()
     const views: ZoneView[] = zones.map((z) => {
       const acct = accounts.find((a) => a.id === z.account_id)
       return {
@@ -227,11 +259,9 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
         status: z.status,
         assignedNs: z.assigned_ns,
         capabilityNote: capabilityNote(acct?.scopes ?? null, acct?.scopes_probed_at ?? null),
-        // 每行一个一次性 token：暂停/删除各自持有，互不串用。
-        confirmToken: newConfirmToken(),
+        confirmToken,
       }
     })
-    const confirmToken = newConfirmToken()
     // 期望值侧写进 HttpOnly Cookie：跨站伪造的表单带不出这个值。
     setCookie(c, CONFIRM_COOKIE_NAME, confirmToken, {
       httpOnly: true,
