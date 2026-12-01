@@ -92,6 +92,8 @@ function login(
     headers: {
       'content-type': 'application/x-www-form-urlencoded',
       'cf-connecting-ip': ip,
+      // 同源（spec §7.5）：变更请求必须带 Origin，缺失即 403。
+      origin: 'https://cf-hub.test',
     },
     body: body.toString(),
   })

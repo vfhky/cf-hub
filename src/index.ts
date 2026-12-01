@@ -24,6 +24,8 @@ import { setZoneSyncRuntime } from './modules/zone/sync'
 import { workerDomainRoutes } from './modules/workers-domain/routes'
 import { setWorkerDomainSyncRuntime } from './modules/workers-domain/sync'
 import { importKey } from './crypto/token'
+import { securityHeaders, withSecurityHeaders, errorRedaction } from './middleware/security'
+import { csrfProtect } from './middleware/csrf'
 
 /** 本 Worker 的绑定。secret 名刻意不出现在这里（见 config.ts 的说明）。 */
 export interface Env extends ConfigEnv {
@@ -86,12 +88,14 @@ export type Variables = { config: Config }
 /** 启动校验失败时的响应体。刻意固定：不含 secret 名、不含堆栈、不含原因。 */
 const CONFIG_ERROR_BODY = '配置错误'
 
-/** fail-closed 响应：503 + 纯文本，绝不回显任何配置值。 */
+/** fail-closed 响应：503 + 纯文本，绝不回显任何配置值。安全头照挂（不因报错掉防护）。 */
 function configErrorResponse(): Response {
-  return new Response(CONFIG_ERROR_BODY, {
-    status: 503,
-    headers: { 'content-type': 'text/plain; charset=utf-8' },
-  })
+  return withSecurityHeaders(
+    new Response(CONFIG_ERROR_BODY, {
+      status: 503,
+      headers: { 'content-type': 'text/plain; charset=utf-8' },
+    }),
+  )
 }
 
 /**
@@ -151,10 +155,23 @@ export default {
     // 行为确定，这里直接指定（SmartRouter 会在 RegExpRouter 抛
     // UnsupportedPathError 时回退到它，但显式指定更可预期）。
     const app = new Hono<{ Bindings: Env; Variables: Variables }>({ router: new TrieRouter() })
+    // 请求层安全（spec §7.5）：安全头必须**最先**注册，这样每条响应（含 fail-closed
+    // 503 之外的 302/403/404/500）都被套上严格 CSP 等头。
+    app.use(securityHeaders())
+    // 错误脱敏：未捕获异常 → 500，响应体只含固定错误码 + 请求 ID，详情只进（脱敏
+    // 后的）服务端日志。刻意挂在 `onError` 而非中间件里：Hono 的 compose 会用
+    // onError 的返回值覆盖中间件返回的响应（实测），挂这里才不会被盖成
+    // "Internal Server Error"。
+    app.onError(errorRedaction())
     app.use(async (c, next) => {
       c.set('config', config)
       await next()
     })
+
+    // CSRF（spec §7.5）：变更请求（POST/PUT/PATCH/DELETE）必须同源，缺失 Origin 也拒
+    // （fail-closed）。挂在鉴权之后：未登录的写请求先 302 到 /login（既有行为），
+    // 登录后的跨站写请求才 403。GET/HEAD/OPTIONS 不受影响。
+    app.use(csrfProtect({ expectedOrigin: new URL(request.url).origin }))
 
     // 受保护路由：无有效会话 → 302 /login。登录路由（/login）是公开的，不在列表里，
     // 否则未登录 POST /login 会被拦成 302 → 重定向死循环。

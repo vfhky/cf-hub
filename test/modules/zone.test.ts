@@ -229,6 +229,8 @@ function postWithFormCookie(path: string, body: URLSearchParams): Promise<Respon
     method: 'POST',
     headers: {
       'content-type': 'application/x-www-form-urlencoded',
+      // 同源（spec §7.5）：变更请求必须带 Origin，缺失即 403。
+      origin: 'https://cf-hub.test',
       cookie: `${cookie}; ${createForm.cookie}`,
     },
     body: body.toString(),
@@ -239,6 +241,8 @@ function postWithFormCookie(path: string, body: URLSearchParams): Promise<Respon
 function post(path: string, body: URLSearchParams, auth = true): Promise<Response> {
   const headers: Record<string, string> = {
     'content-type': 'application/x-www-form-urlencoded',
+    // 同源（spec §7.5）：变更请求必须带 Origin，缺失即 403。
+    origin: 'https://cf-hub.test',
   }
   if (auth) headers.cookie = cookie
   return SELF.fetch(`https://cf-hub.test${path}`, {
@@ -625,6 +629,32 @@ describe('POST /zones/sync：手动同步（spec §10.1）', () => {
     const res = await post('/zones/sync', new URLSearchParams())
     expect(res.status).toBe(200)
     expect(await res.text()).toContain('已排队')
+  })
+
+  it('同步锁被占 → 返回"同步进行中"，不再排第二个任务（spec §10.1）', async () => {
+    nextCfResponse = () => jsonResponse({ success: true, result: [] })
+    // 全局锁行 = 已有任务在跑（runSync 的 acquireLock 会因此返回 busy）。
+    await exec(
+      env.DB,
+      `INSERT INTO sync_runs (id, task, status, cursor, started_at, finished_at)
+       VALUES (?, ?, ?, ?, ?, NULL)`,
+      'lock:global',
+      'syncZones',
+      'running',
+      '0',
+      new Date().toISOString(),
+    )
+    const res = await post('/zones/sync', new URLSearchParams())
+    expect(res.status).toBe(200)
+    const body = await res.text()
+    expect(body).toContain('同步进行中')
+    expect(body).not.toContain('已排队')
+    // 锁仍在（busy 路径不覆盖别人的锁），且没多出审计行。
+    const runs = await query<{ id: string; task: string }>(
+      env.DB,
+      'SELECT id, task FROM sync_runs',
+    )
+    expect(runs.map((r) => r.id)).toEqual(['lock:global'])
   })
 })
 

@@ -37,12 +37,18 @@ import { runMutation, newConfirmToken, type MutationRequest, type MutationOutcom
 import { Budget } from '../../services/budget'
 import { runSync } from '../../sync/runner'
 import { importKey } from '../../crypto/token'
+import { readConfirmCookie, CONFIRM_COOKIE_NAME } from '../../middleware/csrf'
 import { dashboardPage, escapeHtml, type ZoneView } from '../../views/dashboard'
 import { capabilityNote, joinNs, parseZones, scopeUpdateStatement } from './shared'
 import { syncZones, ZONE_SYNC_TASK_ID } from './sync'
 
-/** 建 Zone 表单的二次确认 token 存放的 Cookie 名（HttpOnly，双提交的"期望值"侧）。 */
-export const CONFIRM_COOKIE_NAME = 'cfhub-confirm'
+/**
+ * 建 Zone 表单的二次确认 token 存放的 Cookie 名（HttpOnly，双提交的"期望值"侧）。
+ *
+ * 定义已收敛到 `middleware/csrf.ts`（各模块共用一份实现）；这里保留再导出，兼容既有
+ * 以 `modules/zone/routes` 为来源的引用。
+ */
+export { CONFIRM_COOKIE_NAME }
 
 /** 路由要用的、超出 `ModuleDeps` 的窄依赖（由 `index.ts` 从已校验配置传入）。 */
 export interface ZoneRouteOptions extends ModuleDeps {
@@ -353,15 +359,36 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
   app.post('/sync', async (c) => {
     // 手动同步：`waitUntil` 起后台任务，立即返回"已排队"（spec §10.1）。
     // 工作项由 `syncZones.work()` 给完整列表，预算/游标/互斥由 `runSync` 负责。
+    //
+    // **busy 必须回显**（spec §10.1"已有任务在跑时返回同步进行中"）：`runSync` 抢不到
+    // 全局锁时返回 `{status:'busy'}` 且**不写审计行**，故不能在 waitUntil 里把它丢掉
+    // 再无条件回"已排队"——那样用户会以为排上了，实际什么都没发生。这里先跑一轮
+    // （抢锁是第一步，busy 时立刻返回），非 busy 才把"跑完剩下的"挂到 waitUntil。
     const work = await syncZones.work!()
-    c.executionCtx.waitUntil(
-      runSync(db, c.executionCtx, {
-        taskId: ZONE_SYNC_TASK_ID,
-        runId: crypto.randomUUID(),
-        budget: new Budget(subrequestBudget),
-        work,
-      }),
-    )
+    const taskId = ZONE_SYNC_TASK_ID
+    const newRunId = () => crypto.randomUUID()
+    // 先跑一轮（抢锁是 runSync 的第一步）：busy → 立刻回"同步进行中"，绝不排队。
+    const first = await runSync(db, c.executionCtx, {
+      taskId,
+      runId: newRunId(),
+      budget: new Budget(subrequestBudget),
+      work,
+    })
+    if (first.status === 'busy') {
+      return c.html('<div class="notice">同步进行中</div>')
+    }
+    // 已抢到锁并跑完一轮（预算耗尽则 partial 留游标）：续跑挂后台，页面立即回"已排队"。
+    if (first.status === 'partial') {
+      c.executionCtx.waitUntil(
+        runSync(db, c.executionCtx, {
+          taskId,
+          runId: newRunId(),
+          budget: new Budget(subrequestBudget),
+          work,
+          cursor: first.processed,
+        }),
+      )
+    }
     return c.html('<div class="notice">已排队</div>')
   })
 
@@ -378,17 +405,4 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
   }
 
   return app
-}
-
-/** 从 Cookie 头里取建 Zone 表单的期望值 token（无则 undefined → 管线 fail-closed 拒绝）。 */
-function readConfirmCookie(c: { req: { header(name: string): string | undefined } }): string | undefined {
-  const header = c.req.header('cookie')
-  if (header === undefined || header === '') return undefined
-  for (const part of header.split(';')) {
-    const trimmed = part.trim()
-    if (trimmed.startsWith(`${CONFIRM_COOKIE_NAME}=`)) {
-      return trimmed.slice(CONFIRM_COOKIE_NAME.length + 1)
-    }
-  }
-  return undefined
 }
