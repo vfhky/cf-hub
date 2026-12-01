@@ -256,6 +256,29 @@ describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可
     expect(sessions[0]!.sub).toBe(USERNAME)
   })
 
+  it('登录后跟随真实跳转落到跨账号仪表盘（不是 404、不是 stub）', async () => {
+    const res = await loginAndGetCookie()
+    // 登录成功 302 到 `/`；`/该` 必须收口到仪表盘，否则用户撞 404。
+    expect(res.status).toBe(302)
+    expect(res.headers.get('location')).toBe('/')
+
+    const root = await get('/')
+    expect(root.status).toBe(302)
+    expect(root.headers.get('location')).toBe('/dashboard')
+
+    const dash = await get('/dashboard')
+    expect(dash.status).toBe(200)
+    const body = await dash.text()
+    // 跨账号视图：两个模块的数据同在一页（spec §1/§2），不是 `<h1>dashboard</h1>` 那种 stub。
+    expect(body).toContain('<table')
+    expect(body).not.toContain('<h1>dashboard</h1>')
+    for (const needle of FORBIDDEN_IN_BODY) {
+      expect(body.includes(needle), `dashboard body 不得包含 ${needle}`).toBe(false)
+    }
+    // 落地页只读 D1，一次 CF 都不打（spec §10）。
+    expect(fetchMock).toHaveBeenCalledTimes(0)
+  })
+
   it('带会话访问两个模块页面 → 200 且一次 CF 都不打（页面只读 D1）', async () => {
     await loginAndGetCookie()
 
