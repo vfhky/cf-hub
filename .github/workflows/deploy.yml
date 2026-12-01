@@ -36,6 +36,14 @@ jobs:
 
       - run: npm ci
 
+      # 生成 Cloudflare 运行时类型（D1Database / KVNamespace / ExecutionContext…）。
+      # `src/worker-env.d.ts` 是 wrangler 生成的产物、不入库（见 .gitignore），
+      # 故 CI 必须先跑这一步——否则 typecheck 会因找不到这些全局类型而红。
+      # 同时它决定 `crypto` 的解析走 workerd 类型而非 @types/node 的 webcrypto，
+      # 缺了会让 crypto/password.ts 报 BufferSource 不兼容。
+      - name: 生成 Cloudflare 类型
+        run: npm run cf-typegen
+
       # 类型检查含 test/ 自己的 tsconfig（见 package.json 的 typecheck 脚本）。
       - name: 类型检查
         run: npm run typecheck
