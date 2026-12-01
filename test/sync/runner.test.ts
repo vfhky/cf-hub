@@ -36,7 +36,7 @@ const migrations = inject('migrations')
 /** 测试用假 secret（非真实密钥），只在运行时塞进 env 以通过 fail-closed 校验。 */
 const SECRETS: Record<string, string> = {
   SESSION_SECRET: 'test-session-secret-32-bytes-long',
-  TOKEN_ENC_KEY: 'test-token-enc-key-32-bytes-placeholder',
+  TOKEN_ENC_KEY: 'k'.repeat(32),
   ADMIN_USERNAME: 'admin',
   ADMIN_PASSWORD_HASH: 'test-hash-placeholder',
 }

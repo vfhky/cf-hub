@@ -21,6 +21,8 @@ import { registry } from './modules/registry'
 import type { ModuleManifest } from './modules/types'
 import { zoneRoutes } from './modules/zone/routes'
 import { setZoneSyncRuntime } from './modules/zone/sync'
+import { workerDomainRoutes } from './modules/workers-domain/routes'
+import { setWorkerDomainSyncRuntime } from './modules/workers-domain/sync'
 import { importKey } from './crypto/token'
 
 /** 本 Worker 的绑定。secret 名刻意不出现在这里（见 config.ts 的说明）。 */
@@ -115,6 +117,7 @@ export async function runScheduled(
   // `fetch` 那条路的 `setZoneSyncRuntime` 根本没执行过，否则 `work()` 会
   // 因 runtime 为空返回 [] → 该行被标 ok 却什么都没做（评审 Important 3）。
   setZoneSyncRuntime({ db: env.DB, key: await importKey(config.TOKEN_ENC_KEY) })
+  setWorkerDomainSyncRuntime({ db: env.DB, key: await importKey(config.TOKEN_ENC_KEY) })
 
   const pending = await collectPendingSync(env.DB, modules)
   for (const task of pending) {
@@ -160,7 +163,7 @@ export default {
     // 每个前缀挂两个形状：`/zones` 本身 + `/zones/*` 全部子路径（TrieRouter 的 `*`
     // 只匹配子路径，不含前缀本身）。
     const authMw = authMiddleware({ db: env.DB, sessionSecret: config.SESSION_SECRET })
-    const PROTECTED_PREFIXES = ['/dashboard', '/zones']
+    const PROTECTED_PREFIXES = ['/dashboard', '/zones', '/worker-domains']
     for (const prefix of PROTECTED_PREFIXES) {
       app.use(prefix, authMw)
       app.use(`${prefix}/*`, authMw)
@@ -181,9 +184,19 @@ export default {
     // 同步任务的 db/key 是运行时资源，经 setZoneSyncRuntime 注入（SyncTaskDef 无参）。
     const tokenEncKey = await importKey(config.TOKEN_ENC_KEY)
     setZoneSyncRuntime({ db: env.DB, key: tokenEncKey })
+    // Workers 自定义域同步任务的运行时（db/key）同样在这里注入（SyncTaskDef 无参）。
+    setWorkerDomainSyncRuntime({ db: env.DB, key: tokenEncKey })
     app.route(
       '/zones',
       zoneRoutes({
+        db: env.DB,
+        tokenEncKey: config.TOKEN_ENC_KEY,
+        subrequestBudget: config.SUBREQUEST_BUDGET,
+      }),
+    )
+    app.route(
+      '/worker-domains',
+      workerDomainRoutes({
         db: env.DB,
         tokenEncKey: config.TOKEN_ENC_KEY,
         subrequestBudget: config.SUBREQUEST_BUDGET,

@@ -1,0 +1,652 @@
+/**
+ * Workers 自定义域模块：manifest + 路由 + 同步（spec §2、§4 C2、§7.5、§8、§9、§10；plan Task 13）。
+ *
+ * 测试跑在真实 workerd 里，经 `cloudflare:test` 的 `SELF` 打到 Worker 入口。
+ * `env` 与 Worker 同 isolate，故测试侧 `env.DB` 预置的账号/zone/worker_domains 行
+ * 与服务端读到的是同一个库；CF 出口用 `vi.stubGlobal('fetch', ...)` 替身，完全离线、
+ * 且调用次数可断言（A3：二次确认没过时一次都不能打）。
+ *
+ * 本文件在 `default` project 下跑（无 secret），故 `beforeEach` 自己把 4 个**确定
+ * 性假 secret** 注入 `env` 以通过 fail-closed 启动校验（与 zone.test.ts 同法）。
+ *
+ * 核心不变量：
+ * - `GET /worker-domains` 只读 D1 跨账号返回全部自定义域，一次 CF 都不打（页面永不实时打 CF）。
+ * - 写操作（增/删）走 `MutationService`：缺二次确认 token → 拒绝、CF 调用 0 次、D1 无变更；
+ *   成功 → worker_domains 变更与审计在同一事务。
+ * - **C2 同账号绑定**：增自定义域时若 zone 不属于 worker 所在账号 → 拒绝、CF 调用 0 次、无写入。
+ * - 受保护路由必须挂上鉴权：无会话访问 `/worker-domains` → 302 `/login`（不是 404/200）。
+ * - 同步：`work()` 返回**完整**工作项列表（runner 按游标切片）；403/9109 按 `missing_scope`
+ *   记账到 `accounts` 并缓存，首次成功调用清除标记。
+ * - 模板默认转义：域名里的 `<script>` 在 HTML 里被转义。
+ * - 任何响应体都不含 Token 明文/密文/nonce/secret（A1）。
+ */
+import { describe, it, expect, beforeEach, afterEach, vi, inject } from 'vitest'
+import { SELF, env, applyD1Migrations } from 'cloudflare:test'
+import { exec, query } from '../../src/db/client'
+import { importKey, encryptToken } from '../../src/crypto/token'
+import { issueSession } from '../../src/auth/session'
+import { Budget } from '../../src/services/budget'
+import { runSync } from '../../src/sync/runner'
+import { workersDomainManifest, WORKER_DOMAIN_SYNC_TASK_ID } from '../../src/modules/workers-domain/manifest'
+import { syncWorkerDomains, setWorkerDomainSyncRuntime } from '../../src/modules/workers-domain/sync'
+import { registry, getModule } from '../../src/modules/registry'
+import type { TestMigration } from '../global-setup'
+
+const migrations = inject('migrations')
+
+/** 最小 ExecutionContext（runScheduled 只用 waitUntil）。 */
+function fakeCtx(): ExecutionContext {
+  return { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext
+}
+
+/** 假配置：全部是测试占位值，不是真实密钥。 */
+const SECRETS: Record<string, string> = {
+  SESSION_SECRET: 'test-session-secret-32-bytes-long',
+  TOKEN_ENC_KEY: 'k'.repeat(32),
+  ADMIN_USERNAME: 'admin',
+  ADMIN_PASSWORD_HASH: 'test-hash-placeholder',
+}
+
+/** Token 明文替身（非真实凭据）；断言它绝不出现在任何响应体里。 */
+const PLAINTEXT = 'cf-token-plaintext-canary-0123456789'
+
+/** 两个账号的行 id（AAD 绑定它）与展示 id（审计 `account` 列）。 */
+const ROW_A = 'acct-row-a'
+const ROW_B = 'acct-row-b'
+const ACCT_A = ROW_A
+const ACCT_B = ROW_B
+
+/** 每个账号行的密文/nonce（运行时现算，库里无明文）。 */
+let cipherA: string
+let nonceA: string
+let cipherB: string
+let nonceB: string
+
+/** 已登录会话的 Cookie（`name=value` 段）。 */
+let cookie: string
+
+/** 建自定义域表单的二次确认：表单 token 与 `cfhub-confirm` Cookie 里的期望值一致（双提交）。 */
+let createForm: { token: string; cookie: string }
+
+/** 预置 wd_a 的 synced_at（断言"缺权限不改 worker_domains"用）。 */
+let syncedAtA: string
+
+interface WorkerDomainRow {
+  account_id: string
+  domain: string
+  worker_name: string
+  zone: string | null
+  status: string
+  synced_at: string | null
+}
+
+interface AccountRow {
+  id: string
+  name: string
+  scopes: string | null
+  scopes_probed_at: string | null
+}
+
+interface AuditRow {
+  ts: string
+  jti: string | null
+  account: string | null
+  action: string
+  target: string | null
+  result: string
+  request_id: string | null
+}
+
+async function domainRows(): Promise<WorkerDomainRow[]> {
+  return query<WorkerDomainRow>(
+    env.DB,
+    'SELECT account_id, domain, worker_name, zone, status, synced_at FROM worker_domains',
+  )
+}
+
+async function accountRow(id: string): Promise<AccountRow | undefined> {
+  const rows = await query<AccountRow>(
+    env.DB,
+    'SELECT id, name, scopes, scopes_probed_at FROM accounts WHERE id = ?',
+    id,
+  )
+  return rows[0]
+}
+
+async function auditRows(): Promise<AuditRow[]> {
+  return query<AuditRow>(
+    env.DB,
+    'SELECT ts, jti, account, action, target, result, request_id FROM audit',
+  )
+}
+
+/** 绝不能出现在任何响应体里的敏感值（A1）。密文/nonce 在 beforeEach 里补上。 */
+const FORBIDDEN_IN_BODY: string[] = [PLAINTEXT, ...Object.values(SECRETS)]
+
+beforeEach(async () => {
+  vi.restoreAllMocks()
+  fetchMock.mockClear()
+  vi.stubGlobal('fetch', fetchMock)
+
+  await applyD1Migrations(env.DB, migrations)
+  await exec(env.DB, 'DELETE FROM worker_domains')
+  await exec(env.DB, 'DELETE FROM zones')
+  await exec(env.DB, 'DELETE FROM accounts')
+  await exec(env.DB, 'DELETE FROM audit')
+  await exec(env.DB, 'DELETE FROM sessions')
+  await exec(env.DB, 'DELETE FROM sync_runs')
+  for (const [k, v] of Object.entries(SECRETS)) {
+    ;(env as unknown as Record<string, unknown>)[k] = v
+  }
+
+  const key = await importKey(SECRETS.TOKEN_ENC_KEY!) // 32 字节
+  // 同步任务的运行时（db/key）由 index.ts 在正常请求/Cron 里注入；直接测 work() 时
+  // 不走 fetch，故这里显式注入同一份，避免依赖"上一个用例跑过 fetch"的隐式状态。
+  setWorkerDomainSyncRuntime({ db: env.DB, key })
+  const a = await encryptToken(key, ROW_A, PLAINTEXT)
+  const b = await encryptToken(key, ROW_B, PLAINTEXT)
+  cipherA = a.cipher
+  nonceA = a.nonce
+  cipherB = b.cipher
+  nonceB = b.nonce
+  // 密文/nonce 也是敏感值（A1）：补进禁用清单。
+  FORBIDDEN_IN_BODY.push(cipherA, cipherB, nonceA, nonceB)
+
+  for (const [id, name, cipher, nonce] of [
+    [ROW_A, 'acct-one', cipherA, nonceA],
+    [ROW_B, 'acct-two', cipherB, nonceB],
+  ] as const) {
+    await exec(
+      env.DB,
+      `INSERT INTO accounts (id, name, cf_account_id, token_cipher, nonce, scopes, scopes_probed_at)
+       VALUES (?, ?, ?, ?, ?, NULL, NULL)`,
+      id,
+      name,
+      `cf-${name}`,
+      cipher,
+      nonce,
+    )
+  }
+
+  // 两个账号各一个 zone：C2 同账号绑定的判定依据（zone 归属账号）。
+  await exec(
+    env.DB,
+    `INSERT INTO zones (account_id, zone_id, name, status, custom_domain_count)
+     VALUES (?, ?, ?, ?, ?)`,
+    ACCT_A,
+    'zone_a',
+    'a.example.com',
+    'active',
+    0,
+  )
+  await exec(
+    env.DB,
+    `INSERT INTO zones (account_id, zone_id, name, status, custom_domain_count)
+     VALUES (?, ?, ?, ?, ?)`,
+    ACCT_B,
+    'zone_b',
+    'b.example.com',
+    'active',
+    0,
+  )
+
+  // 预置两个账号各一个自定义域（跨账号列表的数据源，只读 D1）。
+  await exec(
+    env.DB,
+    `INSERT INTO worker_domains (account_id, domain, worker_name, zone, status, synced_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    ACCT_A,
+    'wd-a.example.com',
+    'worker-a',
+    'a.example.com',
+    'active',
+    new Date().toISOString(),
+  )
+  await exec(
+    env.DB,
+    `INSERT INTO worker_domains (account_id, domain, worker_name, zone, status, synced_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    ACCT_B,
+    'wd-b.example.com',
+    'worker-b',
+    'b.example.com',
+    'active',
+    new Date().toISOString(),
+  )
+
+  syncedAtA = new Date().toISOString()
+  await exec(
+    env.DB,
+    'UPDATE worker_domains SET synced_at = ? WHERE domain = ?',
+    syncedAtA,
+    'wd-a.example.com',
+  )
+
+  const { cookie: signed } = await issueSession(env.DB, 'admin', SECRETS.SESSION_SECRET!)
+  cookie = signed.split(';')[0]
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
+
+/** 带会话（或匿名）请求 Worker。 */
+function get(path: string, opts: { auth?: boolean } = {}): Promise<Response> {
+  const headers: Record<string, string> = {}
+  if (opts.auth === true) headers.cookie = cookie
+  return SELF.fetch(`https://cf-hub.test${path}`, { headers, redirect: 'manual' })
+}
+
+/** 带会话 + 表单 Cookie 的 POST（模拟浏览器带回 Set-Cookie）。 */
+function postWithFormCookie(path: string, body: URLSearchParams): Promise<Response> {
+  return SELF.fetch(`https://cf-hub.test${path}`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      cookie: `${cookie}; ${createForm.cookie}`,
+    },
+    body: body.toString(),
+    redirect: 'manual',
+  })
+}
+
+function post(path: string, body: URLSearchParams, auth = true): Promise<Response> {
+  const headers: Record<string, string> = {
+    'content-type': 'application/x-www-form-urlencoded',
+  }
+  if (auth) headers.cookie = cookie
+  return SELF.fetch(`https://cf-hub.test${path}`, {
+    method: 'POST',
+    headers,
+    body: body.toString(),
+    redirect: 'manual',
+  })
+}
+
+describe('workers-domain manifest：声明与注册（spec §8、C5）', () => {
+  it('声明 requiresScopes Workers Scripts:Write 与全部路由/同步/审计事件', () => {
+    expect(workersDomainManifest.id).toBe('workers-domain')
+    expect(workersDomainManifest.requiresScopes).toContain('Workers Scripts:Write')
+    expect(workersDomainManifest.routes.map((r) => `${r.method} ${r.path}`)).toEqual([
+      'GET /',
+      'POST /',
+      'POST /:id/delete',
+      'POST /sync',
+    ])
+    expect(workersDomainManifest.sync?.taskId).toBe(WORKER_DOMAIN_SYNC_TASK_ID)
+    expect(typeof workersDomainManifest.sync?.work).toBe('function')
+    expect(workersDomainManifest.auditEvents).toContain('worker_domain.create')
+  })
+
+  it('已注册进编译期注册表（getModule 查得到）', () => {
+    expect(registry.map((m) => m.id)).toContain('workers-domain')
+    expect(getModule('workers-domain').requiresScopes).toContain('Workers Scripts:Write')
+  })
+})
+
+describe('GET /worker-domains：跨账号只读 D1（spec §10）', () => {
+  it('跨账号返回全部自定义域，一次 CF 都不打', async () => {
+    const res = await get('/worker-domains', { auth: true })
+    expect(res.status).toBe(200)
+    const body = await res.text()
+    expect(body).toContain('wd-a.example.com')
+    expect(body).toContain('wd-b.example.com')
+    // 页面永不实时打 CF API。
+    expect(fetchMock).toHaveBeenCalledTimes(0)
+  })
+
+  it('模板默认转义：域名按不可信输入处理（spec §7.5）', async () => {
+    await exec(
+      env.DB,
+      `INSERT INTO worker_domains (account_id, domain, worker_name, zone, status)
+       VALUES (?, ?, ?, ?, ?)`,
+      ACCT_A,
+      '<script>alert(1)</script>',
+      'worker-x',
+      'a.example.com',
+      'active',
+    )
+    const body = await (await get('/worker-domains', { auth: true })).text()
+    expect(body).not.toContain('<script>alert(1)</script>')
+    expect(body).toContain('&lt;script&gt;')
+  })
+
+  it('未登录 → 302 /login（受保护路由必须挂上鉴权）', async () => {
+    const res = await get('/worker-domains')
+    expect(res.status).toBe(302)
+    expect(res.headers.get('location')).toBe('/login')
+  })
+})
+
+describe('POST /worker-domains：增自定义域走 MutationService（spec §9、A3）', () => {
+  it('缺二次确认 token → 拒绝，CF 调用 0 次、D1 无变更', async () => {
+    const res = await post(
+      '/worker-domains',
+      new URLSearchParams({ domain: 'new.example.com', worker_name: 'w', zone: 'a.example.com', account: ACCT_A }),
+    )
+    expect(res.status).toBe(200)
+    expect(await res.text()).toContain('需要二次确认')
+    expect(fetchMock).toHaveBeenCalledTimes(0)
+    expect(await domainRows()).toHaveLength(2)
+    expect(await auditRows()).toHaveLength(0)
+  })
+
+  it('成功 → 写入 worker_domains 并返回页面，变更与审计同事务', async () => {
+    nextCfResponse = () => jsonResponse({ success: true, result: { id: 'd1', name: 'new.example.com' } })
+    createForm = await confirmToken()
+
+    const res = await postWithFormCookie(
+      '/worker-domains',
+      new URLSearchParams({
+        domain: 'new.example.com',
+        worker_name: 'worker-new',
+        zone: 'a.example.com',
+        account: ACCT_A,
+        confirm_token: createForm.token,
+      }),
+    )
+    const body = await res.text()
+    expect(res.status).toBe(200)
+    expect(body).toContain('new.example.com')
+
+    const rows = await domainRows()
+    expect(rows).toHaveLength(3)
+    const created = rows.find((r) => r.domain === 'new.example.com')
+    expect(created?.worker_name).toBe('worker-new')
+    expect(created?.zone).toBe('a.example.com')
+    expect(created?.account_id).toBe(ACCT_A)
+
+    const audit = await auditRows()
+    expect(audit.map((a) => a.action)).toContain('worker_domain.create')
+    expect(audit.find((a) => a.action === 'worker_domain.create')?.result).toBe('ok')
+  })
+
+  it('C2 同账号绑定：跨账号 zone 被拒，CF 调用 0 次、无写入', async () => {
+    createForm = await confirmToken()
+    // zone_b 属于账号 B，worker 在账号 A → 跨账号绑定，平台不允许，必须拒绝。
+    const res = await postWithFormCookie(
+      '/worker-domains',
+      new URLSearchParams({
+        domain: 'cross.example.com',
+        worker_name: 'worker-cross',
+        zone: 'b.example.com',
+        account: ACCT_A,
+        confirm_token: createForm.token,
+      }),
+    )
+    const body = await res.text()
+    expect(res.status).toBe(200)
+    expect(body).toContain('同账号')
+    expect(fetchMock).toHaveBeenCalledTimes(0)
+    expect(await domainRows()).toHaveLength(2)
+  })
+
+  it('CF 报缺权限（403/9109）→ 记账到 accounts 并提示，不写 worker_domains', async () => {
+    nextCfResponse = () => jsonResponse({ success: false, errors: [{ code: 9109 }] }, 403)
+    createForm = await confirmToken()
+
+    const res = await postWithFormCookie(
+      '/worker-domains',
+      new URLSearchParams({
+        domain: 'new.example.com',
+        worker_name: 'worker-new',
+        zone: 'a.example.com',
+        account: ACCT_A,
+        confirm_token: createForm.token,
+      }),
+    )
+    const body = await res.text()
+    expect(body).toContain('Workers Scripts:Write')
+    expect(await domainRows()).toHaveLength(2)
+    const acct = await accountRow(ACCT_A)
+    expect(acct?.scopes).toContain('missing:Workers Scripts:Write')
+    expect(acct?.scopes_probed_at).not.toBeNull()
+  })
+
+  it('增自定义域成功 → 清除该账号的 missing 标记（spec §8 首次成功即清除）', async () => {
+    await exec(
+      env.DB,
+      'UPDATE accounts SET scopes = ?, scopes_probed_at = ? WHERE id = ?',
+      'missing:Workers Scripts:Write',
+      new Date().toISOString(),
+      ACCT_A,
+    )
+    nextCfResponse = () => jsonResponse({ success: true, result: { id: 'd1', name: 'new.example.com' } })
+    createForm = await confirmToken()
+    await postWithFormCookie(
+      '/worker-domains',
+      new URLSearchParams({
+        domain: 'new.example.com',
+        worker_name: 'worker-new',
+        zone: 'a.example.com',
+        account: ACCT_A,
+        confirm_token: createForm.token,
+      }),
+    )
+    const acct = await accountRow(ACCT_A)
+    expect(acct?.scopes).toBeNull()
+    expect(acct?.scopes_probed_at).not.toBeNull()
+  })
+
+  it('响应体不含 Token 明文/密文/nonce/secret（A1）', async () => {
+    nextCfResponse = () => jsonResponse({ success: true, result: { id: 'd1', name: 'new.example.com' } })
+    createForm = await confirmToken()
+    const res = await postWithFormCookie(
+      '/worker-domains',
+      new URLSearchParams({
+        domain: 'new.example.com',
+        worker_name: 'worker-new',
+        zone: 'a.example.com',
+        account: ACCT_A,
+        confirm_token: createForm.token,
+      }),
+    )
+    const body = await res.text()
+    for (const needle of FORBIDDEN_IN_BODY) {
+      expect(body.includes(needle), `响应体不得包含 ${needle}`).toBe(false)
+    }
+  })
+
+  it('表单 token 与 Cookie 期望值不一致（跨站伪造）→ 拒绝，CF 调用 0 次', async () => {
+    createForm = await confirmToken()
+    const res = await postWithFormCookie(
+      '/worker-domains',
+      new URLSearchParams({
+        domain: 'new.example.com',
+        worker_name: 'worker-new',
+        zone: 'a.example.com',
+        account: ACCT_A,
+        confirm_token: 'forged',
+      }),
+    )
+    expect(await res.text()).toContain('需要二次确认')
+    expect(fetchMock).toHaveBeenCalledTimes(0)
+    expect(await domainRows()).toHaveLength(2)
+  })
+})
+
+describe('POST /worker-domains/:id/delete：删自定义域（spec §9）', () => {
+  it('删除缺二次确认 → 拒绝，CF 调用 0 次、行仍在', async () => {
+    const res = await post('/worker-domains/wd-a.example.com/delete', new URLSearchParams())
+    expect(await res.text()).toContain('需要二次确认')
+    expect(fetchMock).toHaveBeenCalledTimes(0)
+    expect(await domainRows()).toHaveLength(2)
+  })
+
+  it('删除成功（提交行表单里渲染的 token）→ CF DELETE 后本地行消失，并记审计', async () => {
+    nextCfResponse = () => jsonResponse({ success: true, result: { id: 'wd-a.example.com' } })
+    createForm = await rowConfirm('wd-a.example.com')
+    const res = await postWithFormCookie(
+      '/worker-domains/wd-a.example.com/delete',
+      new URLSearchParams({ confirm_token: createForm.token }),
+    )
+    expect(res.status).toBe(200)
+    expect((await domainRows()).map((r) => r.domain)).not.toContain('wd-a.example.com')
+    expect((await auditRows()).map((a) => a.action)).toContain('worker_domain.delete')
+  })
+
+  it('未登录写操作 → 302 /login，CF 调用 0 次', async () => {
+    const res = await post('/worker-domains/wd-a.example.com/delete', new URLSearchParams({ confirm_token: 'x' }), false)
+    expect(res.status).toBe(302)
+    expect(res.headers.get('location')).toBe('/login')
+    expect(fetchMock).toHaveBeenCalledTimes(0)
+  })
+})
+
+describe('syncWorkerDomains：同步任务（spec §8、§10）', () => {
+  it('work() 返回完整工作项列表：每个账号一项', async () => {
+    const work = await syncWorkerDomains.work!()
+    expect(work).toHaveLength(2)
+    expect(work.map((w) => w.key).sort()).toEqual([ACCT_A, ACCT_B].sort())
+  })
+
+  it('逐项同步：拉 CF 列表后 upsert 到 D1（只读页面数据源）', async () => {
+    nextCfResponse = () =>
+      jsonResponse({
+        success: true,
+        result: [
+          { id: 'wd_a', name: 'wd-a.example.com', zone_name: 'a.example.com', status: 'active', worker_name: 'worker-a' },
+        ],
+      })
+    const work = await syncWorkerDomains.work!()
+    await work[0]!.run(new Budget(50))
+    const rows = await domainRows()
+    expect(rows.find((r) => r.domain === 'wd-a.example.com')?.synced_at).not.toBe(syncedAtA)
+    expect((await accountRow(ACCT_A))?.scopes).toBeNull()
+  })
+
+  it('403/9109 按 missing_scope 记账到 accounts 并缓存，UI 可读', async () => {
+    nextCfResponse = () => jsonResponse({ success: false, errors: [{ code: 9109 }] }, 403)
+    const work = await syncWorkerDomains.work!()
+    await work[0]!.run(new Budget(50))
+    const acct = await accountRow(ACCT_A)
+    expect(acct?.scopes).toContain('missing:Workers Scripts:Write')
+    expect(acct?.scopes_probed_at).not.toBeNull()
+    // 缺权限的账号不改 worker_domains：synced_at 仍是预置值（不是本轮同步时间）。
+    expect((await domainRows()).find((r) => r.domain === 'wd-a.example.com')?.synced_at).toBe(syncedAtA)
+  })
+
+  it('已标记缺权限后首次成功调用清除标记', async () => {
+    await exec(env.DB, 'UPDATE accounts SET scopes = ?, scopes_probed_at = ? WHERE id = ?', 'missing:Workers Scripts:Write', new Date().toISOString(), ACCT_A)
+    nextCfResponse = () => jsonResponse({ success: true, result: [] })
+    const work = await syncWorkerDomains.work!()
+    await work[0]!.run(new Budget(50))
+    const acct = await accountRow(ACCT_A)
+    expect(acct?.scopes).toBeNull()
+    expect(acct?.scopes_probed_at).not.toBeNull()
+  })
+
+  it('预算耗尽：runner 传 Budget，工作项 consume(1)，耗尽即 partial 留游标', async () => {
+    nextCfResponse = () => jsonResponse({ success: true, result: [] })
+    const work = await syncWorkerDomains.work!()
+    expect(work).toHaveLength(2)
+    const result = await runSync(env.DB, fakeCtx(), {
+      taskId: WORKER_DOMAIN_SYNC_TASK_ID,
+      runId: 'run_budget_wd',
+      budget: new Budget(1),
+      work,
+    })
+    expect(result.status).toBe('partial')
+    expect(result.processed).toBe(1)
+    const rows = await query<{ id: string; status: string; cursor: string | null }>(
+      env.DB,
+      'SELECT id, status, cursor FROM sync_runs WHERE id = ?',
+      'run_budget_wd',
+    )
+    expect(rows[0]?.status).toBe('partial')
+    expect(rows[0]?.cursor).toBe('1')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('Cron 冷启动：不依赖 beforeEach 注入，runScheduled 自己注入运行时并跑完', async () => {
+    setWorkerDomainSyncRuntime(undefined as unknown as { db: D1Database; key: CryptoKey })
+    nextCfResponse = () => jsonResponse({ success: true, result: [] })
+    await exec(
+      env.DB,
+      `INSERT INTO sync_runs (id, task, status, cursor, started_at, finished_at)
+       VALUES (?, ?, ?, ?, ?, NULL)`,
+      'run-cron-cold-wd',
+      WORKER_DOMAIN_SYNC_TASK_ID,
+      'partial',
+      '0',
+      new Date().toISOString(),
+    )
+    const { runScheduled } = await import('../../src/index')
+    await runScheduled(env, fakeCtx())
+    const rows = await query<{ id: string; status: string }>(
+      env.DB,
+      'SELECT id, status FROM sync_runs WHERE id = ?',
+      'run-cron-cold-wd',
+    )
+    expect(rows[0]?.status).toBe('ok')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('POST /worker-domains/sync：手动同步（spec §10.1）', () => {
+  it('未登录 → 302 /login', async () => {
+    const res = await post('/worker-domains/sync', new URLSearchParams(), false)
+    expect(res.status).toBe(302)
+    expect(res.headers.get('location')).toBe('/login')
+  })
+
+  it('已登录 → 已排队', async () => {
+    nextCfResponse = () => jsonResponse({ success: true, result: [] })
+    const res = await post('/worker-domains/sync', new URLSearchParams())
+    expect(res.status).toBe(200)
+    expect(await res.text()).toContain('已排队')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 测试替身：CF 出口（离线）+ 二次确认 token 的获取。
+//
+// 二次确认 token 由页面持有、不进审计/日志，故测试从渲染出的表单里取（与真实
+// 用户路径一致），而不是去 import 内部生成函数。
+// ---------------------------------------------------------------------------
+
+/** 下一次 CF 响应的构造器；缺省返回一个空列表。 */
+let nextCfResponse: () => Response = () => jsonResponse({ success: true, result: [] })
+
+const fetchMock = vi.fn(async (_input: RequestInfo | URL) => nextCfResponse())
+
+function jsonResponse(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  })
+}
+
+/** 从页面的建自定义域表单里取二次确认 token 与配套 Cookie（真实用户路径）。 */
+async function confirmToken(): Promise<{ token: string; cookie: string }> {
+  const res = await get('/worker-domains', { auth: true })
+  const html = await res.text()
+  const createFormHtml = /<form method="post" action="\/worker-domains">([\s\S]*?)<\/form>/.exec(html)?.[1] ?? ''
+  const match = /name="confirm_token" value="([^"]+)"/.exec(createFormHtml)
+  const setCookie = res.headers.get('set-cookie') ?? ''
+  const cookieMatch = /cfhub-confirm=([^;]+)/.exec(setCookie)
+  if (match === null || cookieMatch === null) {
+    throw new Error('页面未渲染二次确认 token / 未下发 cfhub-confirm Cookie')
+  }
+  return { token: match[1]!, cookie: `cfhub-confirm=${cookieMatch[1]!}` }
+}
+
+/**
+ * 从页面**某一行**（域名定位）的删除表单里取 token + Cookie。
+ *
+ * 与 `confirmToken` 分开是刻意的：行表单的 token 必须真能提交成功，故这里读行内
+ * 渲染出的那个值，而不是复用建表单的。
+ */
+async function rowConfirm(domain: string): Promise<{ token: string; cookie: string }> {
+  const res = await get('/worker-domains', { auth: true })
+  const html = await res.text()
+  const rowHtml = html.split('<tr>').find((chunk) => chunk.includes(domain)) ?? ''
+  const match = /name="confirm_token" value="([^"]+)"/.exec(rowHtml)
+  const setCookie = res.headers.get('set-cookie') ?? ''
+  const cookieMatch = /cfhub-confirm=([^;]+)/.exec(setCookie)
+  if (match === null || cookieMatch === null) {
+    throw new Error(`未找到 ${domain} 行的二次确认 token / Cookie`)
+  }
+  return { token: match[1]!, cookie: `cfhub-confirm=${cookieMatch[1]!}` }
+}

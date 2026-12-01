@@ -1,0 +1,380 @@
+/**
+ * Workers 自定义域模块路由（spec §2、§4 C2、§7.5、§8、§9、§10.1；plan Task 13）。
+ *
+ * 路由由 `index.ts` 收集后挂载（`app.route('/worker-domains', ...)`），故
+ * `RouteDef.path` 是相对挂载点 `/worker-domains` 的路径：
+ *
+ * - `GET /`：跨账号列表，**只读 D1**（页面永不实时打 CF API，spec §10）。
+ * - `POST /`：增自定义域，走 `runMutation`（二次确认 → C2 校验 → CF → D1 事务 → 审计）。
+ * - `POST /:id/delete`：删。
+ * - `POST /sync`：`ctx.waitUntil()` 起后台同步，立即返回"已排队"（spec §10.1）。
+ *
+ * C2 同账号绑定（spec §4）：增自定义域时校验 `zone` 属于 `worker` 所在账号，跨账号
+ * 绑定平台不允许，直接拒绝——且**先于任何 CF 调用**（不产生外部副作用）。
+ *
+ * 二次确认 token（spec §9）：GET 渲染时生成**一个** token，同时写进每个表单（建
+ * 自定义域表单 + 每行的删除表单）与 HttpOnly Cookie（`cfhub-confirm`）。POST 时管线
+ * 比对"表单回传值"与"Cookie 里的期望值"——攻击者跨站伪造表单拿不到 Cookie，故双提交
+ * 成立。**全页共用一个 token**是刻意的：每行一个 token 会与 Cookie 里的那一个不一致，
+ * 导致行操作永远被拒。
+ *
+ * 不变量：
+ * - 写操作**只经 `runMutation`**，模块不自行写 D1（A3）：`apply` 只做 CF 调用并
+ *   返回"要在同一事务里写的语句"（含能力记账的 UPDATE），事务与审计由管线负责。
+ * - 二次确认不过 → 拒绝，**先于任何 CF 调用**（管线保证）。
+ * - C2 校验不过 → 拒绝，**先于任何 CF 调用**（本模块保证）。
+ * - CF 调用成功（含增/删）→ 清除该账号的 `missing:` 标记（spec §8 首次成功即清除），
+ *   且这条记账与变更同事务。
+ * - 响应体不含 Token 明文/密文/nonce/配置值（A1）：CF 错误只出固定提示 + 权限名。
+ * - 未登录由 `index.ts` 的 `authMiddleware` 拦在 `/worker-domains` 前缀上（本模块不重复鉴权）。
+ */
+
+import { Hono } from 'hono'
+import { setCookie } from 'hono/cookie'
+import type { ModuleDeps } from '../types'
+import type { Env, Variables } from '../../index'
+import { query } from '../../db/client'
+import { cfRequest } from '../../integrations/cf/client'
+import { cfErrorFromResponse, isCfFailure } from '../../integrations/cf/errors'
+import { runMutation, newConfirmToken, type MutationRequest, type MutationOutcome } from '../../services/mutation'
+import { Budget } from '../../services/budget'
+import { runSync } from '../../sync/runner'
+import { importKey } from '../../crypto/token'
+import { dashboardPage, escapeHtml, type WorkerDomainView } from '../../views/dashboard'
+import { capabilityNote, parseWorkerDomains, scopeUpdateStatement, zoneBelongsToAccount } from './shared'
+import { syncWorkerDomains, WORKER_DOMAIN_SYNC_TASK_ID } from './sync'
+
+/** 建自定义域表单的二次确认 token 存放的 Cookie 名（HttpOnly，双提交的"期望值"侧）。 */
+export const CONFIRM_COOKIE_NAME = 'cfhub-confirm'
+
+/** 路由要用的、超出 `ModuleDeps` 的窄依赖（由 `index.ts` 从已校验配置传入）。 */
+export interface WorkerDomainRouteOptions extends ModuleDeps {
+  /** 已校验配置里的 `TOKEN_ENC_KEY`（导入 AES 密钥用）。 */
+  tokenEncKey: string
+  /** 每请求 CF subrequest 上限（来自 `Config.SUBREQUEST_BUDGET`）。 */
+  subrequestBudget: number
+}
+
+interface WorkerDomainRow {
+  account_id: string
+  domain: string
+  worker_name: string
+  zone: string | null
+  status: string
+}
+
+interface AccountRow {
+  id: string
+  name: string
+  scopes: string | null
+  scopes_probed_at: string | null
+}
+
+/** 一次变更要用的账号定位信息（CF 调用 + 记账）。 */
+interface AccountRef {
+  /** `accounts.id`（解密 AAD）。 */
+  rowId: string
+  /** 审计 `account` 列记这个。 */
+  accountId: string
+}
+
+async function loadAccounts(db: D1Database): Promise<AccountRow[]> {
+  return query<AccountRow>(db, 'SELECT id, name, scopes, scopes_probed_at FROM accounts')
+}
+
+/** 跨账号读全部自定义域：页面唯一数据源（只读 D1）。 */
+async function loadWorkerDomains(db: D1Database): Promise<WorkerDomainRow[]> {
+  return query<WorkerDomainRow>(
+    db,
+    'SELECT account_id, domain, worker_name, zone, status FROM worker_domains',
+  )
+}
+
+/** 失败提示：只出固定串 + 权限名（不含响应体、不含 Token）。 */
+function failureHtml(kind: string): string {
+  if (kind === 'missing_scope') {
+    return '<div class="error">该账号 Token 缺 Workers Scripts:Write，已跳过</div>'
+  }
+  if (kind === 'rate_limited') return '<div class="error">CF 限流，请稍后重试</div>'
+  return '<div class="error">变更失败</div>'
+}
+
+/**
+ * 构造 Workers 自定义域路由。
+ *
+ * 依赖经参数注入（不读 env）：`TOKEN_ENC_KEY` 与预算由 `index.ts` 从已校验的
+ * `Config` 传入，本模块拿不到别的配置。
+ */
+export function workerDomainRoutes(
+  options: WorkerDomainRouteOptions,
+): Hono<{ Bindings: Env; Variables: Variables }> {
+  const { db, tokenEncKey, subrequestBudget } = options
+  const app = new Hono<{ Bindings: Env; Variables: Variables }>()
+
+  // 密钥只导入一次（导入的是 CryptoKey 句柄，不是明文）。
+  const keyPromise = importKey(tokenEncKey)
+
+  function mutationReq(
+    confirmToken: string | undefined,
+    expectedConfirmToken: string | undefined,
+    account: string | null,
+  ): MutationRequest {
+    return { db, confirmToken, expectedConfirmToken, jti: null, account }
+  }
+
+  /** 增自定义域的模块侧执行体：C2 已校验 → 调 CF → 变更语句 + 审计事件（事务由管线开）。 */
+  async function applyCreate(
+    ctx: { db: D1Database },
+    _req: MutationRequest,
+    account: AccountRef,
+    domain: string,
+    workerName: string,
+    zone: string,
+  ): Promise<MutationOutcome> {
+    const key = await keyPromise
+    const res = await cfRequest(ctx.db, key, account, `/accounts/${account.accountId}/workers/domains`, {
+      method: 'PUT',
+      body: JSON.stringify({ name: domain, zone_name: zone, environment: 'production' }),
+    })
+    const cfSummary = `cf:status=${res.status}`
+
+    if (isCfFailure(res)) {
+      const err = await cfErrorFromResponse(res)
+      // 缺权限：记账语句进**同一事务**（A3），审计由管线记 failed。
+      const scopeStmt = await scopeUpdateStatement(
+        ctx.db,
+        account.rowId,
+        err.kind,
+        new Date().toISOString(),
+      )
+      return {
+        statements: [scopeStmt],
+        audit: { action: 'worker_domain.create', target: domain, result: 'failed' },
+        cfSummary,
+        html: failureHtml(err.kind),
+      }
+    }
+
+    // 成功即清除该账号的 missing 标记（spec §8），与变更同事务。
+    const scopeStmt = await scopeUpdateStatement(
+      ctx.db,
+      account.rowId,
+      'ok',
+      new Date().toISOString(),
+    )
+    const created = parseWorkerDomains(await res.text())[0]
+    return {
+      statements: [
+        ctx.db
+          .prepare(
+            `INSERT INTO worker_domains (account_id, domain, worker_name, zone, status, synced_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(account_id, domain) DO UPDATE SET
+               worker_name = excluded.worker_name,
+               zone = excluded.zone,
+               status = excluded.status,
+               synced_at = excluded.synced_at`,
+          )
+          .bind(
+            account.accountId,
+            domain,
+            workerName,
+            zone,
+            created?.status ?? 'active',
+            new Date().toISOString(),
+          ),
+        scopeStmt,
+      ],
+      audit: { action: 'worker_domain.create', target: domain, result: 'ok' },
+      cfSummary,
+      html: `<div class="worker-domain">已创建 ${escapeHtml(domain)}（Worker: ${escapeHtml(workerName)}）</div>`,
+    }
+  }
+
+  /** 删除的执行体。 */
+  function applyDelete(
+    domain: string,
+    account: AccountRef,
+  ): (ctx: { db: D1Database }, req: MutationRequest) => Promise<MutationOutcome> {
+    return async (ctx, _req) => {
+      const key = await keyPromise
+      const res = await cfRequest(
+        ctx.db,
+        key,
+        account,
+        `/accounts/${account.accountId}/workers/domains/${encodeURIComponent(domain)}`,
+        { method: 'DELETE' },
+      )
+      const cfSummary = `cf:status=${res.status}`
+
+      if (isCfFailure(res)) {
+        const err = await cfErrorFromResponse(res)
+        const scopeStmt = await scopeUpdateStatement(
+          ctx.db,
+          account.rowId,
+          err.kind,
+          new Date().toISOString(),
+        )
+        return {
+          statements: [scopeStmt],
+          audit: { action: 'worker_domain.delete', target: domain, result: 'failed' },
+          cfSummary,
+          html: failureHtml(err.kind),
+        }
+      }
+
+      const scopeStmt = await scopeUpdateStatement(
+        ctx.db,
+        account.rowId,
+        'ok',
+        new Date().toISOString(),
+      )
+      return {
+        statements: [
+          ctx.db
+            .prepare('DELETE FROM worker_domains WHERE account_id = ? AND domain = ?')
+            .bind(account.accountId, domain),
+          scopeStmt,
+        ],
+        audit: { action: 'worker_domain.delete', target: domain, result: 'ok' },
+        cfSummary,
+        html: `<div class="worker-domain">已删除 ${escapeHtml(domain)}</div>`,
+      }
+    }
+  }
+
+  app.get('/', async (c) => {
+    const [accounts, domains] = await Promise.all([loadAccounts(db), loadWorkerDomains(db)])
+    // 全页共用一个二次确认 token：表单回传值与 Cookie 里的期望值一致（双提交）。
+    const confirmToken = newConfirmToken()
+    const views: WorkerDomainView[] = domains.map((d) => {
+      const acct = accounts.find((a) => a.id === d.account_id)
+      return {
+        accountName: acct?.name ?? d.account_id,
+        domain: d.domain,
+        workerName: d.worker_name,
+        zone: d.zone,
+        status: d.status,
+        capabilityNote: capabilityNote(acct?.scopes ?? null, acct?.scopes_probed_at ?? null),
+        confirmToken,
+      }
+    })
+    // 期望值侧写进 HttpOnly Cookie：跨站伪造的表单带不出这个值。
+    setCookie(c, CONFIRM_COOKIE_NAME, confirmToken, {
+      httpOnly: true,
+      secure: true,
+      sameSite: 'Strict',
+      path: '/worker-domains',
+      maxAge: 600,
+    })
+    return c.html(
+      dashboardPage({
+        zones: [],
+        workerDomains: views,
+        accounts: accounts.map((a) => ({ id: a.id, name: a.name })),
+        confirmToken,
+      }),
+    )
+  })
+
+  app.post('/', async (c) => {
+    const form = await c.req.formData().catch(() => null)
+    const domain = form?.get('domain')
+    const workerName = form?.get('worker_name')
+    const zone = form?.get('zone')
+    const account = form?.get('account')
+    const confirmToken = form?.get('confirm_token')
+    const accountId = typeof account === 'string' && account !== '' ? account : null
+    const expected = readConfirmCookie(c)
+    const domainName = typeof domain === 'string' ? domain : ''
+    const worker = typeof workerName === 'string' ? workerName : ''
+    const zoneName = typeof zone === 'string' ? zone : ''
+
+    const result = await runMutation(
+      mutationReq(typeof confirmToken === 'string' ? confirmToken : undefined, expected, accountId),
+      async (ctx, req) => {
+        if (accountId === null) {
+          return {
+            statements: [],
+            audit: { action: 'worker_domain.create', target: null, result: 'failed' as const },
+            html: '<div class="error">账号无效</div>',
+          }
+        }
+        // C2 同账号绑定：zone 必须属于该账号，跨账号绑定平台不允许。
+        // 校验先于任何 CF 调用（不产生外部副作用）。
+        if (!(await zoneBelongsToAccount(ctx.db, accountId, zoneName))) {
+          return {
+            statements: [],
+            audit: { action: 'worker_domain.create', target: domainName, result: 'failed' as const },
+            html: '<div class="error">Zone 与 Worker 必须同账号</div>',
+          }
+        }
+        return applyCreate(ctx, req, { rowId: accountId, accountId }, domainName, worker, zoneName)
+      },
+    )
+    return c.html(result.html)
+  })
+
+  app.post('/:id/delete', async (c) => {
+    const domain = c.req.param('id')!
+    const form = await c.req.formData().catch(() => null)
+    const confirmToken = form?.get('confirm_token')
+    const account = await accountOfDomain(domain)
+    const result = await runMutation(
+      mutationReq(
+        typeof confirmToken === 'string' ? confirmToken : undefined,
+        readConfirmCookie(c),
+        account?.accountId ?? null,
+      ),
+      (ctx, req) =>
+        account === null
+          ? Promise.resolve({
+              statements: [],
+              audit: { action: 'worker_domain.delete' as const, target: domain, result: 'failed' as const },
+              html: '<div class="error">自定义域不存在</div>',
+            })
+          : applyDelete(domain, account)(ctx, req),
+    )
+    return c.html(result.html)
+  })
+
+  app.post('/sync', async (c) => {
+    // 手动同步：`waitUntil` 起后台任务，立即返回"已排队"（spec §10.1）。
+    const work = await syncWorkerDomains.work!()
+    c.executionCtx.waitUntil(
+      runSync(db, c.executionCtx, {
+        taskId: WORKER_DOMAIN_SYNC_TASK_ID,
+        runId: crypto.randomUUID(),
+        budget: new Budget(subrequestBudget),
+        work,
+      }),
+    )
+    return c.html('<div class="notice">已排队</div>')
+  })
+
+  /** 读自定义域所属账号（本地 D1，不打 CF）。 */
+  async function accountOfDomain(domain: string): Promise<AccountRef | null> {
+    const rows = await query<{ account_id: string }>(
+      db,
+      'SELECT account_id FROM worker_domains WHERE domain = ?',
+      domain,
+    )
+    const row = rows[0]
+    return row === undefined ? null : { rowId: row.account_id, accountId: row.account_id }
+  }
+
+  return app
+}
+
+/** 从 Cookie 头里取表单的期望值 token（无则 undefined → 管线 fail-closed 拒绝）。 */
+function readConfirmCookie(c: { req: { header(name: string): string | undefined } }): string | undefined {
+  const header = c.req.header('cookie')
+  if (header === undefined || header === '') return undefined
+  for (const part of header.split(';')) {
+    const trimmed = part.trim()
+    if (trimmed.startsWith(`${CONFIRM_COOKIE_NAME}=`)) {
+      return trimmed.slice(CONFIRM_COOKIE_NAME.length + 1)
+    }
+  }
+  return undefined
+}

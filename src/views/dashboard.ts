@@ -33,7 +33,19 @@ export interface ZoneView {
   confirmToken: string
 }
 
-/** 账号选项（建 zone 表单用）。 */
+/** 模板要渲染的一行 Workers 自定义域（含所属账号展示名与能力提示）。 */
+export interface WorkerDomainView {
+  accountName: string
+  domain: string
+  workerName: string
+  zone: string | null
+  status: string
+  capabilityNote: string
+  /** 该行删除表单的二次确认 token（一次性、短窗口）。 */
+  confirmToken: string
+}
+
+/** 账号选项（建 zone / 建自定义域表单用）。 */
 export interface AccountOption {
   id: string
   name: string
@@ -41,6 +53,8 @@ export interface AccountOption {
 
 export interface DashboardOptions {
   zones: ZoneView[]
+  /** Workers 自定义域区块（Task 13）；缺省则不渲染该区块。 */
+  workerDomains?: WorkerDomainView[]
   accounts: AccountOption[]
   /** 建 zone 表单的二次确认 token（一次性、短窗口；不进审计/日志）。 */
   confirmToken: string
@@ -69,12 +83,61 @@ function zoneRow(zone: ZoneView): string {
 </tr>`
 }
 
+function workerDomainRow(domain: WorkerDomainView): string {
+  const zone = domain.zone === null ? '—' : domain.zone
+  return `<tr>
+<td>${escapeHtml(domain.accountName)}</td>
+<td>${escapeHtml(domain.domain)}</td>
+<td>${escapeHtml(domain.workerName)}</td>
+<td>${escapeHtml(zone)}</td>
+<td>${escapeHtml(domain.status)}</td>
+<td>${escapeHtml(domain.capabilityNote)}</td>
+<td>
+<form method="post" action="/worker-domains/${encodeURIComponent(domain.domain)}/delete">
+<input type="hidden" name="confirm_token" value="${escapeHtml(domain.confirmToken)}">
+<button type="submit">删除</button>
+</form>
+</td>
+</tr>`
+}
+
 /** 渲染 dashboard HTML。所有动态值转义后输出。 */
 export function dashboardPage(options: DashboardOptions): string {
   const rows = options.zones.map(zoneRow).join('\n')
+  const workerDomainRows = (options.workerDomains ?? []).map(workerDomainRow).join('\n')
   const accountOptions = options.accounts
     .map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.name)}</option>`)
     .join('\n')
+  const workerDomainBlock =
+    options.workerDomains === undefined
+      ? ''
+      : `<h2>Workers 自定义域（跨账号）</h2>
+<table>
+<thead>
+<tr><th>账号</th><th>域名</th><th>Worker</th><th>Zone</th><th>状态</th><th>Token 能力</th><th>操作</th></tr>
+</thead>
+<tbody>
+${workerDomainRows}
+</tbody>
+</table>
+<h3>新建自定义域</h3>
+<form method="post" action="/worker-domains">
+<label for="wd-account">账号</label>
+<select id="wd-account" name="account">
+${accountOptions}
+</select>
+<label for="wd-domain">域名</label>
+<input id="wd-domain" name="domain" type="text" required>
+<label for="wd-worker">Worker 名</label>
+<input id="wd-worker" name="worker_name" type="text" required>
+<label for="wd-zone">Zone</label>
+<input id="wd-zone" name="zone" type="text" required>
+<input type="hidden" name="confirm_token" value="${escapeHtml(options.confirmToken)}">
+<button type="submit">创建</button>
+</form>
+<form method="post" action="/worker-domains/sync">
+<button type="submit">同步</button>
+</form>`
   const noticeBlock =
     options.notice === undefined
       ? ''
@@ -113,6 +176,7 @@ ${accountOptions}
 <form method="post" action="/zones/sync">
 <button type="submit">同步</button>
 </form>
+${workerDomainBlock}
 </main>
 </body>
 </html>
