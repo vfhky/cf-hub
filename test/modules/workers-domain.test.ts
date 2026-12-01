@@ -402,6 +402,28 @@ describe('POST /worker-domains：增自定义域走 MutationService（spec §9�
     expect(audit.find((a) => a.action === 'worker_domain.create')?.result).toBe('ok')
   })
 
+  it('审计行的 jti 是真实会话的 jti（spec §7.6 审计字段，不是 null）', async () => {
+    // I2 回归（本模块侧）：原先 `mutationReq` 把 `jti` 硬编码成 null。
+    nextCfResponse = () => jsonResponse({ success: true, result: { id: 'd1', name: 'jti.example.com' } })
+    createForm = await confirmToken()
+    await postWithFormCookie(
+      '/worker-domains',
+      new URLSearchParams({
+        domain: 'jti.example.com',
+        worker_name: 'worker-jti',
+        zone: 'a.example.com',
+        account: ACCT_A,
+        confirm_token: createForm.token,
+      }),
+    )
+
+    const sessions = await query<{ jti: string }>(env.DB, 'SELECT jti FROM sessions')
+    const created = (await auditRows()).find((r) => r.action === 'worker_domain.create')
+    expect(created).toBeDefined()
+    expect(created!.jti).toBe(sessions[0]!.jti)
+    expect(created!.jti).not.toBeNull()
+  })
+
   it('C2 同账号绑定：跨账号 zone 被拒，CF 调用 0 次、无写入', async () => {
     createForm = await confirmToken()
     // zone_b 属于账号 B，worker 在账号 A → 跨账号绑定，平台不允许，必须拒绝。
@@ -572,7 +594,7 @@ describe('POST /worker-domains/:id/delete：删自定义域（spec §9）', () =
 
 describe('syncWorkerDomains：同步任务（spec §8、§10）', () => {
   it('work() 返回完整工作项列表：每个账号一项', async () => {
-    const work = await syncWorkerDomains.work!()
+    const work = await syncWorkerDomains.work()
     expect(work).toHaveLength(2)
     expect(work.map((w) => w.key).sort()).toEqual([ACCT_A, ACCT_B].sort())
   })
@@ -585,7 +607,7 @@ describe('syncWorkerDomains：同步任务（spec §8、§10）', () => {
           { id: 'wd_a', name: 'wd-a.example.com', zone_name: 'a.example.com', status: 'active', worker_name: 'worker-a' },
         ],
       })
-    const work = await syncWorkerDomains.work!()
+    const work = await syncWorkerDomains.work()
     await work[0]!.run(new Budget(50))
     const rows = await domainRows()
     expect(rows.find((r) => r.domain === 'wd-a.example.com')?.synced_at).not.toBe(syncedAtA)
@@ -594,7 +616,7 @@ describe('syncWorkerDomains：同步任务（spec §8、§10）', () => {
 
   it('CF 路径用 cf_account_id，不用 D1 行 id（Task 15 缺陷回归）', async () => {
     nextCfResponse = () => jsonResponse({ success: true, result: [] })
-    const work = await syncWorkerDomains.work!()
+    const work = await syncWorkerDomains.work()
     await work[0]!.run(new Budget(50))
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
@@ -609,7 +631,7 @@ describe('syncWorkerDomains：同步任务（spec §8、§10）', () => {
 
   it('403/9109 按 missing_scope 记账到 accounts 并缓存，UI 可读', async () => {
     nextCfResponse = () => jsonResponse({ success: false, errors: [{ code: 9109 }] }, 403)
-    const work = await syncWorkerDomains.work!()
+    const work = await syncWorkerDomains.work()
     await work[0]!.run(new Budget(50))
     const acct = await accountRow(ACCT_A)
     expect(acct?.scopes).toContain('missing:Workers Scripts:Write')
@@ -621,7 +643,7 @@ describe('syncWorkerDomains：同步任务（spec §8、§10）', () => {
   it('已标记缺权限后首次成功调用清除标记', async () => {
     await exec(env.DB, 'UPDATE accounts SET scopes = ?, scopes_probed_at = ? WHERE id = ?', 'missing:Workers Scripts:Write', new Date().toISOString(), ACCT_A)
     nextCfResponse = () => jsonResponse({ success: true, result: [] })
-    const work = await syncWorkerDomains.work!()
+    const work = await syncWorkerDomains.work()
     await work[0]!.run(new Budget(50))
     const acct = await accountRow(ACCT_A)
     expect(acct?.scopes).toBeNull()
@@ -630,7 +652,7 @@ describe('syncWorkerDomains：同步任务（spec §8、§10）', () => {
 
   it('预算耗尽：runner 传 Budget，工作项 consume(1)，耗尽即 partial 留游标', async () => {
     nextCfResponse = () => jsonResponse({ success: true, result: [] })
-    const work = await syncWorkerDomains.work!()
+    const work = await syncWorkerDomains.work()
     expect(work).toHaveLength(2)
     const result = await runSync(env.DB, fakeCtx(), {
       taskId: WORKER_DOMAIN_SYNC_TASK_ID,

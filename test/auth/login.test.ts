@@ -277,6 +277,79 @@ describe('authMiddleware: 未登录跳 /login', () => {
   })
 })
 
+describe('logout: 精确吊销当前会话（spec §7.3）', () => {
+  /** 发一个带会话 Cookie + 同源 Origin 的 POST /logout。 */
+  function logout(cookie?: string): Promise<Response> {
+    const headers: Record<string, string> = {
+      'content-type': 'application/x-www-form-urlencoded',
+      // 同源（spec §7.5）：变更请求必须带 Origin，缺失即 403。
+      origin: 'https://cf-hub.test',
+    }
+    if (cookie !== undefined) headers.cookie = cookie
+    return SELF.fetch('https://cf-hub.test/logout', {
+      method: 'POST',
+      headers,
+      body: '',
+      redirect: 'manual',
+    })
+  }
+
+  it('登出 → 302 /login，吊销该会话并清掉 Cookie', async () => {
+    const res = await login(credentials(USERNAME, PASSWORD))
+    const cookie = res.headers.get('set-cookie')!.split(';')[0]
+    const jti = (await sessionRows())[0]!.jti
+
+    const out = await logout(cookie)
+    expect(out.status).toBe(302)
+    expect(out.headers.get('location')).toBe('/login')
+    // 清 Cookie：空值 + Max-Age=0 + 同样的 __Host- 属性（Secure/HttpOnly/SameSite）。
+    const cleared = out.headers.get('set-cookie')!
+    expect(cleared).toContain('__Host-cfhub=')
+    expect(cleared).toContain('Max-Age=0')
+    expect(cleared).toContain('Secure')
+    expect(cleared).toContain('HttpOnly')
+    expect(cleared).toContain('SameSite=Strict')
+
+    // 精确吊销：库里这一行被标记 revoked，旧 Cookie 立即失效。
+    const rows = await sessionRows()
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.revoked).toBe(1)
+
+    const after = await SELF.fetch('https://cf-hub.test/zones', {
+      headers: { cookie },
+      redirect: 'manual',
+    })
+    expect(after.status).toBe(302)
+    expect(after.headers.get('location')).toBe('/login')
+  })
+
+  it('未登录登出 → 302 /login（幂等，不报 500）', async () => {
+    const res = await logout()
+    expect(res.status).toBe(302)
+    expect(res.headers.get('location')).toBe('/login')
+    expect(await sessionRows()).toHaveLength(0)
+  })
+
+  it('跨站登出 → 403（变更请求的 Origin 校验对登出同样生效）', async () => {
+    const res = await login(credentials(USERNAME, PASSWORD))
+    const cookie = res.headers.get('set-cookie')!.split(';')[0]
+
+    const cross = await SELF.fetch('https://cf-hub.test/logout', {
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        origin: 'https://evil.example',
+        cookie,
+      },
+      body: '',
+    })
+    expect(cross.status).toBe(403)
+    // 会话没被吊销（跨站请求不该产生副作用）。
+    expect((await sessionRows())[0]!.revoked).toBe(0)
+  })
+})
+
 describe('login: 登录页', () => {
   it('GET /login → 200 且含用户名/密码表单', async () => {
     const res = await SELF.fetch('https://cf-hub.test/login')

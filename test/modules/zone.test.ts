@@ -391,6 +391,45 @@ describe('POST /zones：建 zone 走 MutationService（spec §9、A3）', () => 
     expect(audit.find((a) => a.action === 'zone.create')?.result).toBe('ok')
   })
 
+  it('审计行的 jti 是真实会话的 jti（spec §7.6 审计字段，不是 null）', async () => {
+    // I2 回归：原先 `mutationReq` 把 `jti` 硬编码成 null，每条变更审计都丢了会话
+    // 关联。这里断言审计行带的是**当前会话**的 jti。
+    nextCfResponse = () =>
+      jsonResponse({
+        success: true,
+        result: { id: 'zone_jti', name: 'jti.example.com', status: 'pending', name_servers: [] },
+      })
+    createForm = await confirmToken('jti.example.com')
+    await postWithFormCookie(
+      '/zones',
+      new URLSearchParams({ name: 'jti.example.com', account: ACCT_A, confirm_token: createForm.token }),
+    )
+
+    const rows = await auditRows()
+    const created = rows.find((r) => r.action === 'zone.create')
+    expect(created).toBeDefined()
+    // 会话真落库，且审计里的 jti 与它一致（不是 null、不是别的会话）。
+    const sessions = await query<{ jti: string }>(env.DB, 'SELECT jti FROM sessions')
+    expect(sessions).toHaveLength(1)
+    expect(created!.jti).toBe(sessions[0]!.jti)
+    expect(created!.jti).not.toBeNull()
+  })
+
+  it('审计行的 jti 在失败路径上同样是真实会话（不是只在成功路径）', async () => {
+    // CF 报缺权限 → failed 审计：jti 也必须在。
+    nextCfResponse = () => jsonResponse({ success: false, errors: [{ code: 9109 }] }, 403)
+    createForm = await confirmToken('new.example.com')
+    await postWithFormCookie(
+      '/zones',
+      new URLSearchParams({ name: 'new.example.com', account: ACCT_A, confirm_token: createForm.token }),
+    )
+
+    const sessions = await query<{ jti: string }>(env.DB, 'SELECT jti FROM sessions')
+    const failed = (await auditRows()).filter((r) => r.result === 'failed')
+    expect(failed).toHaveLength(1)
+    expect(failed[0]!.jti).toBe(sessions[0]!.jti)
+  })
+
   it('CF 报缺权限（403/9109）→ 记账到 accounts 并提示，不写 zones', async () => {
     nextCfResponse = () => jsonResponse({ success: false, errors: [{ code: 9109 }] }, 403)
     createForm = await confirmToken('new.example.com')
@@ -575,7 +614,7 @@ describe('POST /zones/:id/pause 与 /delete：改与删（spec §2、§9）', ()
 
 describe('syncZones：同步任务（spec §8、§10）', () => {
   it('work() 返回完整工作项列表：每个账号一项', async () => {
-    const work = await syncZones.work!()
+    const work = await syncZones.work()
     expect(work).toHaveLength(2)
     expect(work.map((w) => w.key).sort()).toEqual([ACCT_A, ACCT_B].sort())
   })
@@ -588,7 +627,7 @@ describe('syncZones：同步任务（spec §8、§10）', () => {
           { id: 'zone_a', name: 'a.example.com', status: 'active', name_servers: ['ns1.a.net'], paused: false },
         ],
       })
-    const work = await syncZones.work!()
+    const work = await syncZones.work()
     await work[0]!.run(new Budget(50))
     const rows = await zoneRows()
     expect(rows.find((r) => r.zone_id === 'zone_a')?.synced_at).not.toBeNull()
@@ -598,7 +637,7 @@ describe('syncZones：同步任务（spec §8、§10）', () => {
 
   it('CF 路径用 cf_account_id，不用 D1 行 id（Task 15 缺陷回归）', async () => {
     nextCfResponse = () => jsonResponse({ success: true, result: [] })
-    const work = await syncZones.work!()
+    const work = await syncZones.work()
     await work[0]!.run(new Budget(50))
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
@@ -614,7 +653,7 @@ describe('syncZones：同步任务（spec §8、§10）', () => {
 
   it('403/9109 按 missing_scope 记账到 accounts 并缓存，UI 可读', async () => {
     nextCfResponse = () => jsonResponse({ success: false, errors: [{ code: 9109 }] }, 403)
-    const work = await syncZones.work!()
+    const work = await syncZones.work()
     await work[0]!.run(new Budget(50))
     const acct = await accountRow(ACCT_A)
     expect(acct?.scopes).toContain('missing:Zone:Write')
@@ -627,7 +666,7 @@ describe('syncZones：同步任务（spec §8、§10）', () => {
   it('已标记缺权限后首次成功调用清除标记', async () => {
     await exec(env.DB, 'UPDATE accounts SET scopes = ?, scopes_probed_at = ? WHERE id = ?', 'missing:Zone:Write', new Date().toISOString(), ACCT_A)
     nextCfResponse = () => jsonResponse({ success: true, result: [] })
-    const work = await syncZones.work!()
+    const work = await syncZones.work()
     await work[0]!.run(new Budget(50))
     const acct = await accountRow(ACCT_A)
     expect(acct?.scopes).toBeNull()
@@ -640,7 +679,7 @@ describe('syncZones：同步任务（spec §8、§10）', () => {
 
   it('预算耗尽：runner 传 Budget，工作项 consume(1)，耗尽即 partial 留游标', async () => {
     nextCfResponse = () => jsonResponse({ success: true, result: [] })
-    const work = await syncZones.work!()
+    const work = await syncZones.work()
     expect(work).toHaveLength(2)
     // 预算 1：第 1 项 consume(1) 后耗尽 → partial，游标停在 1，第 2 项不执行。
     const result = await runSync(env.DB, fakeCtx(), {

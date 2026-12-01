@@ -28,20 +28,15 @@
  *
  * 缓存失效在事务提交之后（`invalidateCache` 钩子）：先提交再失效，避免"先失效
  * 后回滚"把有效缓存清掉。钩子抛错不影响已提交的变更，只补记一条 `failed`。
+ *
+ * **本文件没有任何 `fetch`／CF 出口**：模块执行体（`apply`）才打 CF，管线只做
+ * "二次确认 → 事务 → 审计 → 失效缓存"。故"绝不反向调用 CF 撤销"（spec §7.6）
+ * 是**结构性**保证，而不是靠一个可选钩子来断言——这正是 `cfReverseCall` 选项被
+ * 删除的原因：它从未被 `runMutation` 读取，留着只会让人误以为存在这样一条路径。
  */
 
 import { auditInsertStatement, writeAudit, type AuditEntry } from './audit'
-
-/** 二次确认 token 有效期：10 分钟（一次性、短窗口）。 */
-export const CONFIRM_TOKEN_TTL_SECONDS = 10 * 60
-
-/** 二次确认缺失/不匹配。消息是固定串，绝不含 token 原文（防 A1 泄露）。 */
-export class ConfirmationRequiredError extends Error {
-  constructor() {
-    super('需要二次确认')
-    this.name = 'ConfirmationRequiredError'
-  }
-}
+import { escapeHtml } from '../views/html'
 
 /** 管线结果状态。`rejected` = 二次确认没过；`failed` = 已记 `failed` 审计。 */
 export type MutationStatus = 'ok' | 'rejected' | 'failed'
@@ -112,11 +107,6 @@ export interface RunMutationOptions {
   now?: () => string
   /** 缓存失效钩子（事务提交后调用）。 */
   invalidateCache?: (req: MutationRequest) => Promise<void> | void
-  /**
-   * 反向调用 CF 的钩子。**只为断言"绝不调用"而存在**（spec §7.6 明令禁止）：
-   * 生产实现不传；测试传一个 spy，断言它在任何失败路径上调用次数为 0。
-   */
-  cfReverseCall?: (req: unknown) => Promise<unknown>
 }
 
 /** 绝不能进审计的敏感值（兜底抹掉，spec §7.6）。 */
@@ -155,16 +145,6 @@ export function redact(value: string): string {
     out = out.replace(new RegExp(`("${key}"\\s*:\\s*")([^"]*)(")`, 'gi'), '$1[redacted]$3')
   }
   return out
-}
-
-/** 默认转义（spec §7.5：模板默认转义，DNS 内容按不可信处理）。 */
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;')
 }
 
 /** 拒绝路径的 HTML 片段：脱敏、不含任何请求内容。 */
@@ -328,8 +308,8 @@ export async function runMutation(
  * 生成一次性二次确认 token（路由层渲染表单时调用）。
  *
  * 96 bit 随机（12 字节 base64url），足够不可猜；`compareConfirmToken` 做常量
- * 时间比较。token 本身是一次性、短窗口（`CONFIRM_TOKEN_TTL_SECONDS`）的凭据，
- * 由页面持有，不进审计、不进日志。
+ * 时间比较。token 本身是一次性、短窗口（页面 Cookie 的 `maxAge`，见各模块路由）
+ * 的凭据，由页面持有，不进审计、不进日志。
  */
 export function newConfirmToken(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(12))

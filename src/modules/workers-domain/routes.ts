@@ -26,6 +26,8 @@
  * - CF 调用成功（含增/删）→ 清除该账号的 `missing:` 标记（spec §8 首次成功即清除），
  *   且这条记账与变更同事务。
  * - 响应体不含 Token 明文/密文/nonce/配置值（A1）：CF 错误只出固定提示 + 权限名。
+ * - 审计行的 `jti` 是**真实会话**的 `jti`（spec §7.6 的审计字段之一）：由
+ *   `authMiddleware` 放进上下文的 `session`，本模块不重新解 Cookie。
  * - 未登录由 `index.ts` 的 `authMiddleware` 拦在 `/worker-domains` 前缀上（本模块不重复鉴权）。
  */
 
@@ -42,7 +44,9 @@ import { runSync } from '../../sync/runner'
 import { acquireLock } from '../../sync/lock'
 import { importKey } from '../../crypto/token'
 import { readConfirmCookie, CONFIRM_COOKIE_NAME } from '../../middleware/csrf'
-import { dashboardPage, escapeHtml, type WorkerDomainView } from '../../views/dashboard'
+import { escapeHtml } from '../../views/html'
+import { renderWorkerDomainPage } from '../../views/dashboard-view'
+import { CONFIRM_COOKIE_MAX_AGE_SECONDS } from '../zone/routes'
 import { capabilityNote, parseWorkerDomains, scopeUpdateStatement, zoneBelongsToAccount } from './shared'
 import { syncWorkerDomains, WORKER_DOMAIN_SYNC_TASK_ID } from './sync'
 
@@ -62,7 +66,8 @@ export interface WorkerDomainRouteOptions extends ModuleDeps {
   subrequestBudget: number
 }
 
-interface WorkerDomainRow {
+/** `worker_domains` 表的一行（页面装配用；导出供 `views/dashboard-view` 复用）。 */
+export interface WorkerDomainRow {
   account_id: string
   domain: string
   worker_name: string
@@ -70,7 +75,8 @@ interface WorkerDomainRow {
   status: string
 }
 
-interface AccountRow {
+/** `accounts` 表的一行（页面装配用）。 */
+export interface AccountRow {
   /** D1 行 id：表单 value、解密 AAD、能力记账都用它。 */
   id: string
   name: string
@@ -138,12 +144,22 @@ export function workerDomainRoutes(
   // 密钥只导入一次（导入的是 CryptoKey 句柄，不是明文）。
   const keyPromise = importKey(tokenEncKey)
 
+  /**
+   * 组装 `MutationRequest`：`jti` 是**当前会话**的 `jti`（spec §7.6 的审计字段）。
+   */
   function mutationReq(
+    c: { get(key: 'session'): { jti: string } | undefined },
     confirmToken: string | undefined,
     expectedConfirmToken: string | undefined,
     account: string | null,
   ): MutationRequest {
-    return { db, confirmToken, expectedConfirmToken, jti: null, account }
+    return {
+      db,
+      confirmToken,
+      expectedConfirmToken,
+      jti: c.get('session')?.jti ?? null,
+      account,
+    }
   }
 
   /** 增自定义域的模块侧执行体：C2 已校验 → 调 CF → 变更语句 + 审计事件（事务由管线开）。 */
@@ -271,34 +287,16 @@ export function workerDomainRoutes(
     const [accounts, domains] = await Promise.all([loadAccounts(db), loadWorkerDomains(db)])
     // 全页共用一个二次确认 token：表单回传值与 Cookie 里的期望值一致（双提交）。
     const confirmToken = newConfirmToken()
-    const views: WorkerDomainView[] = domains.map((d) => {
-      const acct = accounts.find((a) => a.id === d.account_id)
-      return {
-        accountName: acct?.name ?? d.account_id,
-        domain: d.domain,
-        workerName: d.worker_name,
-        zone: d.zone,
-        status: d.status,
-        capabilityNote: capabilityNote(acct?.scopes ?? null, acct?.scopes_probed_at ?? null),
-        confirmToken,
-      }
-    })
     // 期望值侧写进 HttpOnly Cookie：跨站伪造的表单带不出这个值。
     setCookie(c, CONFIRM_COOKIE_NAME, confirmToken, {
       httpOnly: true,
       secure: true,
       sameSite: 'Strict',
       path: '/worker-domains',
-      maxAge: 600,
+      maxAge: CONFIRM_COOKIE_MAX_AGE_SECONDS,
     })
-    return c.html(
-      dashboardPage({
-        zones: [],
-        workerDomains: views,
-        accounts: accounts.map((a) => ({ id: a.id, name: a.name })),
-        confirmToken,
-      }),
-    )
+    // 行映射与 `/dashboard` 共用一份（`renderWorkerDomainPage`），避免两处走偏。
+    return c.html(renderWorkerDomainPage(accounts, domains, confirmToken))
   })
 
   app.post('/', async (c) => {
@@ -317,7 +315,12 @@ export function workerDomainRoutes(
     const zoneName = typeof zone === 'string' ? zone : ''
 
     const result = await runMutation(
-      mutationReq(typeof confirmToken === 'string' ? confirmToken : undefined, expected, accountId),
+      mutationReq(
+        c,
+        typeof confirmToken === 'string' ? confirmToken : undefined,
+        expected,
+        accountId,
+      ),
       async (ctx, req) => {
         if (accountId === null) {
           return {
@@ -348,6 +351,7 @@ export function workerDomainRoutes(
     const account = await accountOfDomain(domain)
     const result = await runMutation(
       mutationReq(
+        c,
         typeof confirmToken === 'string' ? confirmToken : undefined,
         readConfirmCookie(c),
         account?.accountId ?? null,
@@ -375,7 +379,7 @@ export function workerDomainRoutes(
     //    必撞主键 → 会把已到手的工作伪装成 busy），释放仍由 runner 的 finally 负责。
     //
     // 这样同时满足三条：立即返回、busy 可见、无"先探测后干活"的 TOCTOU。
-    const work = await syncWorkerDomains.work!()
+    const work = await syncWorkerDomains.work()
     const taskId = WORKER_DOMAIN_SYNC_TASK_ID
     const runId = crypto.randomUUID()
     const acquired = await acquireLock(db, taskId)

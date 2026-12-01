@@ -95,10 +95,13 @@ describe('模块契约：ModuleManifest / RouteDef / SyncTaskDef', () => {
     expect(typeof route.handler).toBe('function')
   })
 
-  it('SyncTaskDef 形状：taskId + run', () => {
-    const sync: SyncTaskDef = { taskId: 'syncZones', run: async () => {} }
+  it('SyncTaskDef 形状：taskId + work（唯一契约，没有 run）', () => {
+    const sync: SyncTaskDef = { taskId: 'syncZones', work: async () => [] }
     expect(sync.taskId).toBe('syncZones')
-    expect(typeof sync.run).toBe('function')
+    expect(typeof sync.work).toBe('function')
+    // `run` 已从类型上移除：collectPendingSync 只认 work，留 run 会让模块被静默
+    // 跳过。类型层面就不允许声明，陷阱关闭。
+    expect('run' in sync).toBe(false)
   })
 
   it('ModuleManifest 形状：spec §8 五个字段，sync 可缺省', () => {

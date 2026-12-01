@@ -10,15 +10,7 @@
  * - 无内联脚本/内联样式（严格 CSP 的前提，§7.5/§7.2）。
  */
 
-/** HTML 转义：`& < > " '` 五个字符。动态值一律先过这里再拼入。 */
-export function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;')
-}
+import { escapeHtml } from './html'
 
 export interface LoginPageOptions {
   /** 错误提示（固定串，如"用户名或密码错误"）；无错则不渲染。 */

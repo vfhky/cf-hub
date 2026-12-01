@@ -341,6 +341,47 @@ describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可
     expect(fetchMock).toHaveBeenCalledTimes(1)
   }, 20_000)
 
+  it('登录后落地页 /dashboard 是跨账号视图（两个模块的数据同在一页，不是占位 stub）', async () => {
+    // I1 回归：`/dashboard` 曾是硬编码 stub（`<h1>dashboard</h1>` + 一个链接），
+    // 登录后落在一个没有产品数据的页面。这里断言它真的渲染两个模块的数据。
+    nextCfResponse = () =>
+      jsonResponse({
+        success: true,
+        result: [
+          {
+            id: 'zone_dash',
+            name: 'dash-zone.example.com',
+            status: 'active',
+            name_servers: ['ns1.dash.net'],
+          },
+        ],
+      })
+    await loginAndGetCookie()
+
+    // 先同步一次，让 D1 里有 zone 数据（页面只读 D1）。
+    const zoneRun = await runOneSync(syncAction(await (await get('/zones')).text()), 'syncZones')
+    expect(zoneRun.status).toBe('ok')
+    fetchMock.mockClear()
+
+    const res = await get('/dashboard')
+    expect(res.status).toBe(200)
+    const body = await res.text()
+
+    // Zone 区块的数据来自 D1。
+    expect(body).toContain('dash-zone.example.com')
+    // Workers 自定义域区块也在同一页（两个模块的区块标题都在）。
+    expect(body).toContain('Workers 自定义域（跨账号）')
+    expect(body).toContain('新建自定义域')
+    // 不再是 stub。
+    expect(body).not.toContain('<h1>dashboard</h1>')
+    // 页面永不实时打 CF（spec §10）。
+    expect(fetchMock).toHaveBeenCalledTimes(0)
+    // 敏感值一个都不回显（A1）。
+    for (const needle of FORBIDDEN_IN_BODY) {
+      expect(body.includes(needle), `/dashboard body 不得包含 ${needle}`).toBe(false)
+    }
+  }, 20_000)
+
   it('建 Zone 写库按行 id（外键），不拿 cf_account_id 当 account_id', async () => {
     nextCfResponse = () =>
       jsonResponse({ success: true, result: { id: 'zone_new', name: 'new.example.com', status: 'pending', name_servers: [] } })

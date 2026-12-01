@@ -9,17 +9,13 @@
  * - 不回显 Token 明文/密文/nonce/任何配置值：本模板只接收 zone 行与账号展示信息。
  * - 无内联脚本/内联样式（严格 CSP 的前提，spec §7.5）。
  * - 建 Zone 不做激活状态机：只显示 CF 分配的 NS（spec §2）。
+ * - 有登出入口（`POST /logout`，spec §7.3 精确吊销）。
  */
 
-/** HTML 转义：`& < > " '` 五个字符。动态值一律先过这里再拼入。 */
-export function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;')
-}
+import { escapeHtml } from './html'
+
+/** 重新导出，兼容既有以 `views/dashboard` 为来源的引用。 */
+export { escapeHtml }
 
 /** 模板要渲染的一行 zone（含所属账号展示名与能力提示）。 */
 export interface ZoneView {
@@ -154,6 +150,9 @@ ${accountOptions}
 <main>
 <h1>Zone（跨账号）</h1>
 ${noticeBlock}
+<form method="post" action="/logout">
+<button type="submit">登出</button>
+</form>
 <table>
 <thead>
 <tr><th>账号</th><th>Zone</th><th>状态</th><th>分配的 NS</th><th>Token 能力</th><th>操作</th></tr>

@@ -14,6 +14,8 @@
  * - 本模块不读 env；`SESSION_SECRET` 由 `index.ts` 从已校验的 `Config` 传入。
  * - 跳转用 302 + `location: /login`，不含任何会话内容。
  * - 放行分支在 `await next()` 之后重设 Cookie（若续期），不影响下游响应。
+ * - 校验过的载荷（含 `jti`）写进上下文变量 `session`：下游路由（审计 `jti`、
+ *   登出吊销）从这里取，不各自重解 Cookie。
  */
 
 import { createMiddleware } from 'hono/factory'
@@ -23,6 +25,7 @@ import {
   SESSION_COOKIE_NAME,
   SESSION_COOKIE_ATTRS,
   signSession,
+  type SessionPayload,
 } from './session'
 import type { Env, Variables } from '../index'
 
@@ -63,6 +66,8 @@ export function authMiddleware(options: AuthMiddlewareOptions) {
 
     // 命中续期窗口时 maybeRefresh 换新 jti/ver；变化则以新 Cookie 覆盖。
     const refreshed = await maybeRefresh(db, payload, sessionSecret)
+    // 下游（审计 jti、登出吊销）用续期后的载荷：续期必换 jti，旧 jti 已失效。
+    c.set('session', refreshed)
     await next()
 
     if (refreshed.jti !== payload.jti) {
@@ -73,4 +78,11 @@ export function authMiddleware(options: AuthMiddlewareOptions) {
       )
     }
   })
+}
+
+/** 取当前请求已校验的会话（未挂鉴权中间件的路由上恒为 undefined）。 */
+export function currentSession(
+  c: { get(key: 'session'): SessionPayload | undefined },
+): SessionPayload | undefined {
+  return c.get('session')
 }

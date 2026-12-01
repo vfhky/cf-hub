@@ -163,4 +163,4 @@ npm run typecheck   # src/ + test/
 
 ## 许可
 
-MIT，见 `package.json` 的 `license` 字段。
+MIT，见根目录的 `LICENSE`（与 `package.json` 的 `license` 字段一致）。

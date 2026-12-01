@@ -14,6 +14,8 @@ import { TrieRouter } from 'hono/router/trie-router'
 import { ConfigError, loadConfig, type Config, type ConfigEnv } from './config'
 import { loginRoute } from './auth/login'
 import { authMiddleware } from './auth/middleware'
+import { logoutRoute } from './auth/logout'
+import type { SessionPayload } from './auth/session'
 import { Budget } from './services/budget'
 import { runSync, type SyncWork } from './sync/runner'
 import { query } from './db/client'
@@ -26,6 +28,10 @@ import { setWorkerDomainSyncRuntime } from './modules/workers-domain/sync'
 import { importKey } from './crypto/token'
 import { securityHeaders, withSecurityHeaders, errorRedaction } from './middleware/security'
 import { csrfProtect } from './middleware/csrf'
+import { newConfirmToken } from './services/mutation'
+import { renderDashboardFromRows } from './views/dashboard-view'
+import type { AccountRow, ZoneRow } from './modules/zone/routes'
+import type { WorkerDomainRow } from './modules/workers-domain/routes'
 
 /** 本 Worker 的绑定。secret 名刻意不出现在这里（见 config.ts 的说明）。 */
 export interface Env extends ConfigEnv {
@@ -69,9 +75,12 @@ export async function collectPendingSync(
     const parsed = Number.parseInt(raw, 10)
     const cursor = Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0
     // 按 task 找模块：模块 id 对应 `sync_runs.task`，模块声明的 sync.taskId
-    // 才是真正的任务标识。未注册的 task（历史遗留/手工插入）跳过，不阻塞其它。
+    // 才是真正的任务标识。
     const module = modules.find((m) => m.id === row.task || m.sync?.taskId === row.task)
-    if (module?.sync?.work === undefined) continue
+    // 未注册的 task（历史遗留/手工插入）跳过，不阻塞其它。
+    // `SyncTaskDef.work` 是必填项（类型上就没有 `run`），故只判模块是否注册：
+    // 原先"有 run 没 work 就被静默跳过"的陷阱已由类型关闭。
+    if (module?.sync === undefined) continue
     pending.push({
       runId: row.id,
       taskId: row.task,
@@ -82,8 +91,8 @@ export async function collectPendingSync(
   return pending
 }
 
-/** 请求上下文上挂载的、已校验过的配置（路由从这里取，不再碰原始 env）。 */
-export type Variables = { config: Config }
+/** 请求上下文上挂载的、已校验过的配置与会话（路由从这里取，不再碰原始 env）。 */
+export type Variables = { config: Config; session: SessionPayload }
 
 /** 启动校验失败时的响应体。刻意固定：不含 secret 名、不含堆栈、不含原因。 */
 const CONFIG_ERROR_BODY = '配置错误'
@@ -181,7 +190,7 @@ export default {
     // 每个前缀挂两个形状：`/zones` 本身 + `/zones/*` 全部子路径（TrieRouter 的 `*`
     // 只匹配子路径，不含前缀本身）。
     const authMw = authMiddleware({ db: env.DB, sessionSecret: config.SESSION_SECRET })
-    const PROTECTED_PREFIXES = ['/dashboard', '/zones', '/worker-domains']
+    const PROTECTED_PREFIXES = ['/dashboard', '/zones', '/worker-domains', '/logout']
     for (const prefix of PROTECTED_PREFIXES) {
       app.use(prefix, authMw)
       app.use(`${prefix}/*`, authMw)
@@ -197,6 +206,8 @@ export default {
         sessionSecret: config.SESSION_SECRET,
       }),
     )
+    // 登出（spec §7.3 精确吊销）：吊销当前会话的 jti 并清 Cookie。
+    app.route('/', logoutRoute({ db: env.DB }))
 
     // Zone 模块（spec §8）：路由依赖经参数注入（窄注入，模块不读 env）。
     // 同步任务的 db/key 是运行时资源，经 setZoneSyncRuntime 注入（SyncTaskDef 无参）。
@@ -221,9 +232,23 @@ export default {
       }),
     )
 
-    app.get('/dashboard', (c) =>
-      c.html('<!doctype html><title>dashboard</title><h1>dashboard</h1><a href="/zones">zones</a>'),
-    )
+    // 跨账号仪表盘（spec §1/§2）：登录后的落地页，**两个模块的数据同在一页**。
+    // 数据只读 D1（页面永不实时打 CF，spec §10）；行映射与 `/zones`、
+    // `/worker-domains` 共用 `views/dashboard-view` 的装配函数，避免三处走偏。
+    app.get('/dashboard', async (c) => {
+      const [accounts, zones, domains] = await Promise.all([
+        query<AccountRow>(env.DB, 'SELECT id, name, cf_account_id, scopes, scopes_probed_at FROM accounts'),
+        query<ZoneRow>(env.DB, 'SELECT account_id, zone_id, name, status, assigned_ns FROM zones'),
+        query<WorkerDomainRow>(
+          env.DB,
+          'SELECT account_id, domain, worker_name, zone, status FROM worker_domains',
+        ),
+      ])
+      // 全页共用一个二次确认 token（与两个模块页面同一约定）；期望值侧的 Cookie
+      // 由各模块路由在各自前缀下下发，故这里只负责渲染。
+      const confirmToken = newConfirmToken()
+      return c.html(renderDashboardFromRows({ accounts, zones, domains }, confirmToken))
+    })
 
     return app.fetch(request, env, ctx)
   },

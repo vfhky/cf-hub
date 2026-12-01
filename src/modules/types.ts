@@ -55,25 +55,22 @@ export interface RouteDef {
  * 由 `sync/runner.ts` 在 `ctx.waitUntil()` 或 Cron 里调用，受 subrequest 预算
  * 约束；耗尽则标 `partial` 并留游标，下轮续跑。
  *
- * 两种用法：
- * - `work()`：返回**完整**工作项列表（推荐）。runner 按游标从 `work[cursor]` 起
- *   逐项执行、逐项扣减预算、耗尽标 partial 留游标——续跑与预算控制由 runner 统一
- *   负责。**不要**在 `work` 里自行按游标切片：runner 已经按游标定位，切片会双重
- *   跳过。
- * - `run()`：整段执行体（无逐项游标）。适合不可切分的短任务。
+ * **唯一契约是 `work()`**：返回**完整**工作项列表，runner 按游标从 `work[cursor]`
+ * 起逐项执行、逐项扣减预算、耗尽标 partial 留游标——续跑与预算控制由 runner 统一
+ * 负责。**不要**在 `work` 里自行按游标切片：runner 已经按游标定位，切片会双重跳过。
  *
- * 二者至少声明一个；`work` 优先。
+ * 刻意**没有** `run?`（整段执行体）这个选项：原先它存在时，`collectPendingSync`
+ * 只认 `work`，声明了 `run` 的模块会被**静默跳过**（任务永远不跑、也不报错）。
+ * 与其留一个静默陷阱，不如让类型只允许 `work`——想同步就实现 `work()`。
  */
 export interface SyncTaskDef {
   /** 任务标识，对应 `sync_runs.task` 与游标键。 */
   taskId: string
-  /** 整段执行体（无逐项游标）。 */
-  run?: () => Promise<void>
   /**
    * 返回**完整**工作项列表（不是从游标切片后的子列表）。
    * runner 从 `work[cursor]` 开始迭代；`cursor` 是已处理项数。
    */
-  work?: () => Promise<SyncWorkItem[]>
+  work: () => Promise<SyncWorkItem[]>
 }
 
 /** 同步工作项：`key` 用于诊断/可读性，`run` 内部自行扣减预算。 */

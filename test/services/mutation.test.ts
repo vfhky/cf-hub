@@ -32,8 +32,6 @@ const CONFIRM_TOKEN = 'confirm-abc123'
 
 /** 模块侧 CF 调用的替身。`vi.fn()` 让调用次数可断言（A3：必须一次都不打）。 */
 const cfCall = vi.fn(async (_req: unknown) => ({ ok: true, status: 200, code: 0 }))
-/** 反向调用替身：spec §7.6 明令禁止，断言它一次都没被调用。 */
-const cfReverseCall = vi.fn(async (_req: unknown) => ({ ok: true }))
 
 let db: MemoryDb
 
@@ -104,7 +102,7 @@ async function zoneCount(): Promise<number> {
 
 beforeEach(async () => {
   vi.clearAllMocks()
-  // 默认：正常 D1。需要"事务失败"的用例自己用 failFirstBatch 重建。
+  // 默认：正常 D1。需要"事务失败"的用例自己用 `failStatementAt` 重建。
   db = createMemoryDb()
   db.defineSchema()
   await exec(db, 'DELETE FROM zones')
@@ -163,12 +161,15 @@ describe('二次确认 token 校验（先于任何 CF 调用）', () => {
 })
 
 describe('CF 成功但 D1 事务失败（spec §7.6：不反向调 CF）', () => {
-  it('CF 成功但 D1 事务失败：记 failed 审计，不反向调 CF', async () => {
+  // 「不反向调 CF」是**结构性**保证：runMutation 里没有任何 fetch/CF 出口
+  // （模块执行体 apply 才打 CF）。故这里不再传一个"反向调用"spy 去断言它
+  // 调用次数为 0——那种断言无论代码如何都成立，证明不了任何事。
+  it('CF 成功但 D1 事务失败：记 failed 审计，变更回滚', async () => {
     // failStatementAt: 2 → 变更语句已写进表，第 2 条（审计）失败 → 走快照恢复。
     // 故 `zoneCount() === 0` 是**回滚的结果**，不是"变更从未写入"。
     db = createMemoryDb({ failStatementAt: 2 })
     db.defineSchema()
-    const result = await runMutation(req(), applyZone, { cfReverseCall })
+    const result = await runMutation(req(), applyZone)
 
     // CF 已应用（cfCall 调过一次），D1 未记账 → 记 failed 审计。
     expect(cfCall).toHaveBeenCalledTimes(1)
@@ -179,8 +180,6 @@ describe('CF 成功但 D1 事务失败（spec §7.6：不反向调 CF）', () =>
     // 摘要并入 target（audit 表无自由文本列），请求 ID 也在。
     expect(failed[0]!.target).toBe('zone_1|cf:status=200,code=0')
     expect(failed[0]!.request_id).toBe('req_test_1')
-    // 反向调用 CF 撤销：一次都没有（反向可能失败且不幂等，不是真正撤销）。
-    expect(cfReverseCall).toHaveBeenCalledTimes(0)
     // 变更确实被回滚了：先确认它写进去过（否则断言无意义）。
     expect(await zoneCount()).toBe(0)
     // 管线以失败收场，返回错误片段而非成功片段。
@@ -308,7 +307,7 @@ describe('正常路径：变更 + 审计同事务写入', () => {
     expect(statements).toHaveLength(2)
   })
 
-  it('二次确认通过 + CF 返回 ok:false → 记 failed 审计，不反向调 CF', async () => {
+  it('二次确认通过 + CF 返回 ok:false → 记 failed 审计，变更不写', async () => {
     const cfNotOk = vi.fn(async (_req: unknown) => ({ ok: false, status: 403, code: 9109 }))
     // 模块侧：CF 未成功 → 不产出变更语句，只报 failed。
     const applyNotOk = async (ctx: { db: D1Database }, r: MutationRequest): Promise<MutationOutcome> => {
@@ -323,11 +322,10 @@ describe('正常路径：变更 + 审计同事务写入', () => {
       }
     }
 
-    const result = await runMutation(req(), applyNotOk, { cfReverseCall })
+    const result = await runMutation(req(), applyNotOk)
 
     // CF 调用过一次；CF 侧未成功 → 变更不写，记 failed。
     expect(cfNotOk).toHaveBeenCalledTimes(1)
-    expect(cfReverseCall).toHaveBeenCalledTimes(0)
     expect(await zoneCount()).toBe(0)
     const rows = await auditRows()
     expect(rows).toHaveLength(1)

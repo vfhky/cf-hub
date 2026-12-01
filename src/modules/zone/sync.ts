@@ -104,6 +104,8 @@ async function syncAccountZones(
       zone.ns_delegation ?? null,
       joinNs(zone.name_servers),
       zone.expires_at ?? null,
+      // CF 的 zone 列表接口不返回"自定义域计数"字段（建 Zone 的响应也没有），
+      // 故该列保持默认 0——不是漏填，是平台不提供（spec §11 保留该列）。
       0,
       now,
     )

@@ -20,14 +20,6 @@ export type SqlValue = string | number | null
 
 export interface MemoryDbOptions {
   /**
-   * 让**第一次** `batch` 调用整体抛错：模拟"事务根本没开始"（D1 不可达）。
-   * `DELETE` 等清理走 `exec`，不计入 batch 次数。
-   *
-   * 注意：这条路径**不经过**语句循环，故不会触发回滚分支。要测"变更已写、审计
-   * 失败 → 整体回滚"，用 `failStatementAt`。
-   */
-  failFirstBatch?: boolean
-  /**
    * 让**第一次** `batch` 调用里的第 n 条语句抛错（1 起算，如 2 = 审计那条）。
    * 前 n-1 条已经写进表，抛错后走快照恢复——用于断言"变更真的被回滚了"
    * （`zoneCount() === 0` 不是恒真，而是回滚的结果）。不指定则不失败。
@@ -219,7 +211,6 @@ export function createMemoryDb(options: MemoryDbOptions = {}): MemoryDb {
     defineSchema,
     async batch<T>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
       batchCalls += 1
-      if (options.failFirstBatch === true && batchCalls === 1) throw new Error('D1 unavailable')
       // 事务语义：先在副本上逐条应用，全部成功才提交；中途失败则一条都不留。
       const snapshot = new Map<string, MemoryTable>()
       for (const [k, v] of tables) snapshot.set(k, { columns: v.columns, rows: [...v.rows] })

@@ -23,6 +23,8 @@
  * - CF 调用成功（含建/暂停/删）→ 清除该账号的 `missing:` 标记（spec §8 首次成功
  *   即清除），且这条记账与变更同事务。
  * - 响应体不含 Token 明文/密文/nonce/配置值（A1）：CF 错误只出固定提示 + 权限名。
+ * - 审计行的 `jti` 是**真实会话**的 `jti`（spec §7.6 的审计字段之一）：由
+ *   `authMiddleware` 放进上下文的 `session` 提供，本模块不重新解 Cookie。
  * - 未登录由 `index.ts` 的 `authMiddleware` 拦在 `/zones` 前缀上（本模块不重复鉴权）。
  */
 
@@ -39,7 +41,8 @@ import { runSync } from '../../sync/runner'
 import { acquireLock } from '../../sync/lock'
 import { importKey } from '../../crypto/token'
 import { readConfirmCookie, CONFIRM_COOKIE_NAME } from '../../middleware/csrf'
-import { dashboardPage, escapeHtml, type ZoneView } from '../../views/dashboard'
+import { escapeHtml } from '../../views/html'
+import { renderZonePage } from '../../views/dashboard-view'
 import { capabilityNote, joinNs, parseZones, scopeUpdateStatement } from './shared'
 import { syncZones, ZONE_SYNC_TASK_ID } from './sync'
 
@@ -51,6 +54,15 @@ import { syncZones, ZONE_SYNC_TASK_ID } from './sync'
  */
 export { CONFIRM_COOKIE_NAME }
 
+/**
+ * 二次确认 Cookie 的有效期（秒）：10 分钟。
+ *
+ * 这里是**唯一**的定义处（原先 `services/mutation.ts` 导出的
+ * `CONFIRM_TOKEN_TTL_SECONDS` 从未被引用，已删除）：token 是一次性、短窗口凭据，
+ * Cookie 的 `maxAge` 就是它的生命周期。
+ */
+export const CONFIRM_COOKIE_MAX_AGE_SECONDS = 10 * 60
+
 /** 路由要用的、超出 `ModuleDeps` 的窄依赖（由 `index.ts` 从已校验配置传入）。 */
 export interface ZoneRouteOptions extends ModuleDeps {
   /** 已校验配置里的 `TOKEN_ENC_KEY`（导入 AES 密钥用；密钥值不进本模块）。 */
@@ -59,7 +71,8 @@ export interface ZoneRouteOptions extends ModuleDeps {
   subrequestBudget: number
 }
 
-interface ZoneRow {
+/** `zones` 表的一行（页面装配用；导出供 `views/dashboard-view` 复用同一份映射）。 */
+export interface ZoneRow {
   account_id: string
   zone_id: string
   name: string
@@ -67,7 +80,8 @@ interface ZoneRow {
   assigned_ns: string | null
 }
 
-interface AccountRow {
+/** `accounts` 表的一行（页面装配用）。 */
+export interface AccountRow {
   /** D1 行 id：表单 value、解密 AAD、能力记账都用它。 */
   id: string
   name: string
@@ -128,13 +142,23 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
   // 密钥只导入一次（导入的是 CryptoKey 句柄，不是明文）。
   const keyPromise = importKey(tokenEncKey)
 
-  /** 组装 `MutationRequest`：`expectedConfirmToken` 是 Cookie 里的期望值。 */
+  /**
+   * 组装 `MutationRequest`：`expectedConfirmToken` 是 Cookie 里的期望值，
+   * `jti` 是**当前会话**的 `jti`（spec §7.6 的审计字段，由鉴权中间件提供）。
+   */
   function mutationReq(
+    c: { get(key: 'session'): { jti: string } | undefined },
     confirmToken: string | undefined,
     expectedConfirmToken: string | undefined,
     account: string | null,
   ): MutationRequest {
-    return { db, confirmToken, expectedConfirmToken, jti: null, account }
+    return {
+      db,
+      confirmToken,
+      expectedConfirmToken,
+      jti: c.get('session')?.jti ?? null,
+      account,
+    }
   }
 
   /** 建 Zone 的模块侧执行体：调 CF → 变更语句 + 审计事件（事务由管线开）。 */
@@ -195,6 +219,8 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
             created?.ns_delegation ?? null,
             assignedNs,
             created?.expires_at ?? null,
+            // CF 建 Zone 的响应里没有"自定义域计数"这个字段（列表接口也没有），
+            // 故该列保持默认 0——不是"忘了填"，是平台不提供（spec §11 保留该列）。
             0,
             new Date().toISOString(),
           ),
@@ -274,33 +300,16 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
     // 全页共用一个二次确认 token：表单回传值与 Cookie 里的期望值一致（双提交）。
     // 每行一个 token 会与 Cookie 不一致 → 行操作永远被拒（评审 Critical 1）。
     const confirmToken = newConfirmToken()
-    const views: ZoneView[] = zones.map((z) => {
-      const acct = accounts.find((a) => a.id === z.account_id)
-      return {
-        accountName: acct?.name ?? z.account_id,
-        zoneId: z.zone_id,
-        name: z.name,
-        status: z.status,
-        assignedNs: z.assigned_ns,
-        capabilityNote: capabilityNote(acct?.scopes ?? null, acct?.scopes_probed_at ?? null),
-        confirmToken,
-      }
-    })
     // 期望值侧写进 HttpOnly Cookie：跨站伪造的表单带不出这个值。
     setCookie(c, CONFIRM_COOKIE_NAME, confirmToken, {
       httpOnly: true,
       secure: true,
       sameSite: 'Strict',
       path: '/zones',
-      maxAge: 600,
+      maxAge: CONFIRM_COOKIE_MAX_AGE_SECONDS,
     })
-    return c.html(
-      dashboardPage({
-        zones: views,
-        accounts: accounts.map((a) => ({ id: a.id, name: a.name })),
-        confirmToken,
-      }),
-    )
+    // 行映射与 `/dashboard` 共用一份（`renderZonePage`），避免两处走偏。
+    return c.html(renderZonePage(accounts, zones, confirmToken))
   })
 
   app.post('/', async (c) => {
@@ -316,7 +325,12 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
     const zoneName = typeof name === 'string' ? name : ''
 
     const result = await runMutation(
-      mutationReq(typeof confirmToken === 'string' ? confirmToken : undefined, expected, accountId),
+      mutationReq(
+        c,
+        typeof confirmToken === 'string' ? confirmToken : undefined,
+        expected,
+        accountId,
+      ),
       (ctx, req) =>
         accountId === null
           ? Promise.resolve({
@@ -337,6 +351,7 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
     const result = await runMutation(
       // 期望值同样取自 HttpOnly Cookie（双提交）：跨站伪造的表单带不出它。
       mutationReq(
+        c,
         typeof confirmToken === 'string' ? confirmToken : undefined,
         readConfirmCookie(c),
         account?.accountId ?? null,
@@ -360,6 +375,7 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
     const account = await accountOfZone(zoneId)
     const result = await runMutation(
       mutationReq(
+        c,
         typeof confirmToken === 'string' ? confirmToken : undefined,
         readConfirmCookie(c),
         account?.accountId ?? null,
@@ -387,7 +403,7 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
     //    必撞主键 → 会把已到手的工作伪装成 busy），释放仍由 runner 的 finally 负责。
     //
     // 这样同时满足三条：立即返回、busy 可见、无"先探测后干活"的 TOCTOU。
-    const work = await syncZones.work!()
+    const work = await syncZones.work()
     const taskId = ZONE_SYNC_TASK_ID
     const runId = crypto.randomUUID()
     const acquired = await acquireLock(db, taskId)

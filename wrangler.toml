@@ -23,4 +23,4 @@ binding = "RATE_LIMIT"
 id = "00000000000000000000000000000000"
 
 # 4 个 secret 一律不进仓库（spec §7.1）：本地放 .dev.vars（已 gitignore），
-# 线上用 `wrangler secret put <NAME>`。示例见 .dev.vars.example。
+# 线上用 `wrangler secret put <NAME>`。示例见 .env.example。
