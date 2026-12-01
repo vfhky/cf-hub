@@ -17,32 +17,61 @@ import { Budget } from './services/budget'
 import { runSync, type SyncWork } from './sync/runner'
 import { query } from './db/client'
 import { registry } from './modules/registry'
+import type { ModuleManifest } from './modules/types'
 
 /** 本 Worker 的绑定。secret 名刻意不出现在这里（见 config.ts 的说明）。 */
 export interface Env extends ConfigEnv {
   DB: D1Database
   RATE_LIMIT: KVNamespace
-  /**
-   * 测试接缝：注入受控的同步工作项与预算，让 Cron 续跑测试不必真打 CF。
-   * 生产不设置（`scheduled` 走真实模块同步任务，Task 12/13 接入）。
-   */
-  __cfHubSyncOverride?: {
-    taskId: string
-    /** 本轮 run id（审计行主键）；缺省用 taskId。 */
-    runId?: string
-    budget: number
-    work: SyncWork[]
-  }
 }
 
 /**
- * 从 env 读测试注入的同步覆盖；生产返回 undefined。
+ * 本轮 Cron 要续跑的 partial 行。
  *
- * 刻意用显式的 env 字段而非模块级可变全局：workerd 里模块级状态跨请求共享，
- * 会让并发测试用例互相串扰；env 每请求/每次调用传入，天然隔离。
+ * 从 `sync_runs` 扫出来，连同模块提供的完整工作项列表一起交给 `runSync`。
  */
-function syncOverride(env: Env): Env['__cfHubSyncOverride'] {
-  return env.__cfHubSyncOverride
+interface PendingSync {
+  /** 审计行 id（续跑时沿用上一轮 partial 行的 id）。 */
+  runId: string
+  /** 任务标识（对应 `sync_runs.task`）。 */
+  taskId: string
+  /** 起始游标（已处理项数）。 */
+  cursor: number
+  /** 完整工作项列表（runner 按游标迭代）。 */
+  work: SyncWork[]
+}
+
+/**
+ * 扫出所有待续跑的 partial 任务，并取模块提供的完整工作项列表。
+ *
+ * `modules` 可注入（默认生产注册表）：测试传含夹具模块的数组，走的是**同一份**
+ * 派发实现，而不是测试专用分支——这正是生产唯一的派发路径。
+ */
+export async function collectPendingSync(
+  db: D1Database,
+  modules: readonly ModuleManifest[] = registry,
+): Promise<PendingSync[]> {
+  const partials = await query<{ id: string; task: string; cursor: string | null }>(
+    db,
+    "SELECT id, task, cursor FROM sync_runs WHERE status = 'partial'",
+  )
+  const pending: PendingSync[] = []
+  for (const row of partials) {
+    const raw = row.cursor ?? '0'
+    const parsed = Number.parseInt(raw, 10)
+    const cursor = Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0
+    // 按 task 找模块：模块 id 对应 `sync_runs.task`，模块声明的 sync.taskId
+    // 才是真正的任务标识。未注册的 task（历史遗留/手工插入）跳过，不阻塞其它。
+    const module = modules.find((m) => m.id === row.task || m.sync?.taskId === row.task)
+    if (module?.sync?.work === undefined) continue
+    pending.push({
+      runId: row.id,
+      taskId: row.task,
+      cursor,
+      work: await module.sync.work(),
+    })
+  }
+  return pending
 }
 
 /** 请求上下文上挂载的、已校验过的配置（路由从这里取，不再碰原始 env）。 */
@@ -57,6 +86,37 @@ function configErrorResponse(): Response {
     status: 503,
     headers: { 'content-type': 'text/plain; charset=utf-8' },
   })
+}
+
+/**
+ * Cron 主体：扫 partial 行续跑。
+ *
+ * `modules` 可注入（默认生产注册表），供测试喂夹具模块走同一份派发逻辑。
+ */
+export async function runScheduled(
+  env: Env,
+  ctx: ExecutionContext,
+  modules: readonly ModuleManifest[] = registry,
+): Promise<void> {
+  let config: Config
+  try {
+    config = loadConfig(env)
+  } catch (err) {
+    // 只有 ConfigError 才吞（转静默返回）；其它异常照常抛出，且不回显任何值。
+    if (err instanceof ConfigError) return
+    throw err
+  }
+
+  const pending = await collectPendingSync(env.DB, modules)
+  for (const task of pending) {
+    await runSync(env.DB, ctx, {
+      taskId: task.taskId,
+      runId: task.runId,
+      budget: new Budget(config.SUBREQUEST_BUDGET),
+      work: task.work,
+      cursor: task.cursor,
+    })
+  }
 }
 
 export default {
@@ -103,67 +163,10 @@ export default {
   // fail-closed：与 fetch 同规矩——先 loadConfig，缺任一必需 secret 即直接返回，
   // 不读 D1、不跑同步、不打 CF。Cron 没有响应可回，故静默返回（绝不"没配就放行"）。
   //
-  // 生产路径：扫 sync_runs 里 status='partial' 的任务，逐个从游标续跑
-  // （Task 12/13 的 syncZones / syncWorkerDomains 接入真实工作项）。
-  // 测试路径：env.__cfHubSyncOverride 注入受控 work 与预算，验证续跑语义。
-  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    let config: Config
-    try {
-      config = loadConfig(env)
-    } catch (err) {
-      // 只有 ConfigError 才吞（转静默返回）；其它异常照常抛出，且不回显任何值。
-      if (err instanceof ConfigError) return
-      throw err
-    }
-
-    const override = syncOverride(env)
-    if (override !== undefined) {
-      // 测试接缝：用注入的 work 续跑。游标从库里 partial 行读。
-      const rows = await query<{ cursor: string | null }>(
-        env.DB,
-        'SELECT cursor FROM sync_runs WHERE id = ?',
-        override.taskId,
-      )
-      const raw = rows[0]?.cursor ?? '0'
-      const cursor = Number.parseInt(raw, 10)
-      await runSync(env.DB, ctx, {
-        taskId: override.taskId,
-        runId: override.runId ?? override.taskId,
-        budget: new Budget(override.budget),
-        work: override.work,
-        cursor: Number.isSafeInteger(cursor) && cursor > 0 ? cursor : 0,
-      })
-      return
-    }
-
-    // 生产路径：扫 partial 任务续跑。工作项由注册表里的模块 sync 提供
-    // （Task 12/13 的 syncZones / syncWorkerDomains 登记后按 taskId 分派）。
-    // 当前注册表为空 → 没有可续跑的任务，空跑（不报错、不建行）。
-    const partials = await query<{ id: string; task: string; cursor: string | null }>(
-      env.DB,
-      "SELECT id, task, cursor FROM sync_runs WHERE status = 'partial'",
-    )
-    for (const row of partials) {
-      const raw = row.cursor ?? '0'
-      const cursor = Number.parseInt(raw, 10)
-      const startCursor = Number.isSafeInteger(cursor) && cursor > 0 ? cursor : 0
-      // 按 task 找模块；未注册的 task（历史遗留/手工插入）跳过，不阻塞其它任务。
-      const module = registry.find((m) => m.sync?.taskId === row.task)
-      if (module?.sync === undefined) continue
-      const sync = module.sync
-      if (sync.work !== undefined) {
-        // 逐项模式：runner 负责预算扣减、耗尽标 partial、游标续跑。
-        await runSync(env.DB, ctx, {
-          taskId: row.task,
-          runId: row.id,
-          budget: new Budget(config.SUBREQUEST_BUDGET),
-          work: await sync.work(startCursor),
-          cursor: startCursor,
-        })
-      } else if (sync.run !== undefined) {
-        // 整段模式：无逐项游标，直接跑（预算由执行体自行约束）。
-        await sync.run()
-      }
-    }
+  // 生产唯一的派发路径：扫 sync_runs 里 status='partial' 的任务，逐个从游标续跑。
+  // 工作项由注册表模块提供（Task 12/13 的 syncZones / syncWorkerDomains）。
+  // 测试通过在注册表里注入夹具模块驱动本路径（无测试专用分支）。
+  async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    await runScheduled(env, ctx)
   },
 }

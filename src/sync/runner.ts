@@ -8,9 +8,14 @@
  * 两者共用本文件的 `runSync`，故预算、互斥、游标语义完全一致，不分叉。
  *
  * 行布局（`sync_runs`）：
- * - 锁行：`id = LOCK_ROW_ID`（全局唯一），`status = 'running'`，`task` 记持锁人；
+ * - 锁行：`id = GLOBAL_LOCK_ROW_ID`（全局唯一），`status = 'running'`，`task` 记持锁人；
  * - 审计行：`id = runId`，`status` 取 ok/partial/failed，`cursor` 记已处理项数。
  * 两者并存：结束时只删锁行，审计行保留（spec §10.1 要页面展示 sync_runs 状态）。
+ *
+ * **审计行用 UPSERT**：续跑时 `runId` 往往就是上一轮 `partial` 行的 id（Cron 扫
+ * partial 行后原 id 续跑）。若用裸 INSERT 会撞主键 → 被 catch 吞成 `failed` →
+ * 该行不再是 partial → Cron 永远扫不到 → 任务被永久卡死。故这里 `INSERT ... ON
+ * CONFLICT(id) DO UPDATE`，把已存在的行重置为 running 再跑。
  *
  * 不变量：
  * - 开头 `acquireLock`：已有 running → 返回 `busy`，不覆盖在跑的任务、不写审计行。
@@ -18,8 +23,9 @@
  *   下轮从游标续跑（已处理项不丢、不重复）。
  * - 工作项抛错 → 标 `failed`，游标停在最后一个成功项（失败项不推进游标）。
  * - 全部完成 → 标 `ok`，游标清空（NULL）。
- * - **所有出口都释放锁**（ok/partial/failed），否则锁行永久卡住。
- * - 游标是"已处理项数"（从 0 起），续跑时从 `work[cursor]` 开始。
+ * - **所有出口都释放锁**（ok/partial/failed），否则锁行卡到陈旧阈值才自愈。
+ * - `work` 是**完整列表**，游标是"已处理项数"（从 0 起），runner 从 `work[cursor]`
+ *   开始迭代——调用方不得再自行切片（否则双重跳过）。
  */
 
 import { Budget } from '../services/budget'
@@ -42,11 +48,19 @@ export interface SyncResult {
 export interface RunSyncOptions {
   /** 对应 `sync_runs.task`（同时是锁行的 `task`）。 */
   taskId: string
-  /** 本轮 run id（审计行 `sync_runs.id`）。 */
+  /**
+   * 本轮 run id（审计行 `sync_runs.id`）。
+   *
+   * 续跑时**可以**等于上一轮 partial 行的 id：审计行用 UPSERT 写入，已存在则
+   * 重置为 running，不会撞主键。
+   */
   runId: string
   /** 本轮预算，来自配置（`Config.SUBREQUEST_BUDGET`）。 */
   budget: Budget
-  /** 完整工作列表；续跑时从 `cursor` 起切片。 */
+  /**
+   * **完整**工作列表（不是从游标切片后的子列表）。
+   * runner 从 `work[cursor]` 开始迭代，调用方不得再自行切片。
+   */
   work: SyncWork[]
   /** 起始游标（已处理项数）；缺省 0。 */
   cursor?: number
@@ -77,10 +91,19 @@ export async function runSync(
   let status: SyncStatus = 'ok'
 
   try {
-    // 2) 审计行先落 running（与锁行并存，id = runId）。
+    // 2) 审计行落 running（与锁行并存，id = runId）。
+    //    UPSERT：续跑时 runId 可能已存在（上一轮 partial 行），裸 INSERT 会撞
+    //    主键 → 被 catch 吞成 failed → 该行不再是 partial → Cron 永远扫不到。
     await exec(
       db,
-      'INSERT INTO sync_runs (id, task, status, cursor, started_at) VALUES (?, ?, ?, ?, ?)',
+      `INSERT INTO sync_runs (id, task, status, cursor, started_at, finished_at)
+       VALUES (?, ?, ?, ?, ?, NULL)
+       ON CONFLICT(id) DO UPDATE SET
+         task = excluded.task,
+         status = excluded.status,
+         cursor = excluded.cursor,
+         started_at = excluded.started_at,
+         finished_at = NULL`,
       options.runId,
       options.taskId,
       'running',
@@ -133,10 +156,10 @@ export async function runSync(
     )
   } finally {
     // 5) 所有出口都释放锁（ok/partial/failed）。
-    await releaseLock(db, options.taskId)
+    await releaseLock(db)
   }
 
- // ctx 只用于满足"同步任务经 waitUntil 承载"的契约；本函数是 async，
+  // ctx 只用于满足"同步任务经 waitUntil 承载"的契约；本函数是 async，
   // 调用方 `ctx.waitUntil(runSync(...))` 即把它挂到来源请求的生命周期上。
   void ctx
 

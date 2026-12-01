@@ -18,11 +18,17 @@
  */
 import { describe, it, expect, beforeEach, inject } from 'vitest'
 import { env, applyD1Migrations } from 'cloudflare:test'
-import worker from '../../src/index'
+import worker, { runScheduled } from '../../src/index'
 import { exec, query } from '../../src/db/client'
 import { Budget } from '../../src/services/budget'
-import { acquireLock, releaseLock, lockRowId } from '../../src/sync/lock'
+import {
+  acquireLock,
+  releaseLock,
+  GLOBAL_LOCK_ROW_ID,
+  LOCK_STALE_AFTER_SECONDS,
+} from '../../src/sync/lock'
 import { runSync, type SyncWork } from '../../src/sync/runner'
+import type { ModuleManifest } from '../../src/modules/types'
 import type { TestMigration } from '../global-setup'
 
 const migrations = inject('migrations')
@@ -40,7 +46,12 @@ function fakeCtx(): ExecutionContext {
   return { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext
 }
 
-/** 直接调用 Worker 的 scheduled handler（绕过 fail-closed 的 fetch 路径）。 */
+/**
+ * 直接调用 Worker 默认导出的 `scheduled` handler。
+ *
+ * 这条路径不带夹具（用真实注册表），用于验证 handler 本身接线正确、fail-closed
+ * 生效；带夹具的续跑用例走 `runScheduled`（handler 内部调用的同一函数）。
+ */
 async function triggerScheduled(): Promise<void> {
   const controller = { scheduledTime: Date.now(), cron: '17 * * * *', noRetry: () => {} }
   await worker.scheduled!(controller as unknown as ScheduledController, env, fakeCtx())
@@ -129,7 +140,7 @@ describe('Budget：显式受控的 subrequest 额度（spec §10、C1）', () =>
 describe('acquireLock：sync_runs 的 running 行做互斥锁（spec §10.1）', () => {
   it('首次 acquire 成功，落一行 running（task 记持锁人）', async () => {
     expect(await acquireLock(env.DB, 'sync1')).toBe(true)
-    const row = await runRow(lockRowId('sync1'))
+    const row = await runRow(GLOBAL_LOCK_ROW_ID)
     expect(row!.status).toBe('running')
     expect(row!.task).toBe('sync1')
   })
@@ -138,23 +149,65 @@ describe('acquireLock：sync_runs 的 running 行做互斥锁（spec §10.1）',
     await acquireLock(env.DB, 'sync1')
     expect(await acquireLock(env.DB, 'sync2')).toBe(false)
     // 锁行的 task 没被第二个任务覆盖。
-    expect((await runRow(lockRowId('sync1')))!.task).toBe('sync1')
+    expect((await runRow(GLOBAL_LOCK_ROW_ID))!.task).toBe('sync1')
     // 第二个任务没有落任何行。
+    const rows = await query<{ n: number }>(env.DB, 'SELECT COUNT(*) AS n FROM sync_runs')
+    expect(rows[0]!.n).toBe(1)
+  })
+
+  it('并发 race：两个不同 taskId 同时 acquire，恰好一个成功（原子互斥）', async () => {
+    // 关键回归：全局常量锁行 id 让主键覆盖所有 taskId 的并发。
+    // 若锁行 id 按 taskId 派生，两个不同 task 会双插成功（TOCTOU）。
+    const results = await Promise.all([
+      acquireLock(env.DB, 'syncA'),
+      acquireLock(env.DB, 'syncB'),
+    ])
+
+    expect(results.filter((r) => r === true)).toHaveLength(1)
+    expect(results.filter((r) => r === false)).toHaveLength(1)
+    // 只有一行锁，且 task 是成功那一个。
     const rows = await query<{ n: number }>(env.DB, 'SELECT COUNT(*) AS n FROM sync_runs')
     expect(rows[0]!.n).toBe(1)
   })
 
   it('释放锁后可再 acquire（锁不是永久的）', async () => {
     await acquireLock(env.DB, 'sync1')
-    await releaseLock(env.DB, 'sync1')
-    expect(await runRow(lockRowId('sync1'))).toBeUndefined()
+    await releaseLock(env.DB)
+    expect(await runRow(GLOBAL_LOCK_ROW_ID)).toBeUndefined()
     expect(await acquireLock(env.DB, 'sync1')).toBe(true)
   })
 
-  it('非 running 状态（partial）不阻塞新 acquire', async () => {
-    await acquireLock(env.DB, 'sync1')
-    await exec(env.DB, "UPDATE sync_runs SET status = 'partial', cursor = '3' WHERE id = ?", lockRowId('sync1'))
+  it('非 running 状态的行不阻塞新 acquire（只有 running 才算持锁）', async () => {
+    // 库里只有一行 partial（不是锁）：新 acquire 应成功。
+    await exec(
+      env.DB,
+      `INSERT INTO sync_runs (id, task, status, cursor) VALUES (?, ?, ?, ?)`,
+      'some_run',
+      'syncZones',
+      'partial',
+      '3',
+    )
     expect(await acquireLock(env.DB, 'sync2')).toBe(true)
+  })
+
+  it('陈旧 running 锁自愈：started_at 早于阈值的锁被覆盖', async () => {
+    // 模拟崩溃遗留：锁行的 started_at 是 20 分钟前（超过 15 分钟阈值）。
+    await acquireLock(env.DB, 'sync1')
+    const stale = new Date(Date.now() - (LOCK_STALE_AFTER_SECONDS + 300) * 1000).toISOString()
+    await exec(env.DB, 'UPDATE sync_runs SET started_at = ? WHERE id = ?', stale, GLOBAL_LOCK_ROW_ID)
+
+    // 新 acquire 应删掉陈旧锁并成功（而不是永远返回 false）。
+    expect(await acquireLock(env.DB, 'sync2')).toBe(true)
+    expect((await runRow(GLOBAL_LOCK_ROW_ID))!.task).toBe('sync2')
+  })
+
+  it('未陈旧的 running 锁不被误删（正常长任务不被并发抢走）', async () => {
+    await acquireLock(env.DB, 'sync1')
+    const fresh = new Date(Date.now() - 60 * 1000).toISOString() // 1 分钟前
+    await exec(env.DB, 'UPDATE sync_runs SET started_at = ? WHERE id = ?', fresh, GLOBAL_LOCK_ROW_ID)
+
+    expect(await acquireLock(env.DB, 'sync2')).toBe(false)
+    expect((await runRow(GLOBAL_LOCK_ROW_ID))!.task).toBe('sync1')
   })
 
   it('task 为空 fail-closed：抛错而非落一行空任务', async () => {
@@ -246,7 +299,7 @@ describe('runSync：预算耗尽标 partial 留游标（spec §10）', () => {
     // 关键：一个工作项都没跑（互斥是真互斥，不是只返回 false）。
     expect(processed).toEqual([])
     // 在跑的锁行没被动过（task 仍是 syncZones），busy 的 run 也没落审计行。
-    expect((await runRow(lockRowId('syncZones')))!.task).toBe('syncZones')
+    expect((await runRow(GLOBAL_LOCK_ROW_ID))!.task).toBe('syncZones')
     expect(await runRow('run_busy')).toBeUndefined()
   })
 
@@ -277,15 +330,42 @@ describe('runSync：预算耗尽标 partial 留游标（spec §10）', () => {
   })
 })
 
+
+
+/**
+ * Cron 续跑测试用夹具模块。
+ *
+ * 关键：不经过任何测试专用分支。测试把夹具模块数组传给 `runScheduled`（生产
+ * `scheduled` 调用的就是它，默认参数是真实注册表），走的是**同一份**派发实现。
+ * 夹具 id 用 `__fixture__`，不抢 Task 12/13 的 'zone' / 'workers-domain'。
+ */
+const FIXTURE_TASK_ID = '__fixture_sync__'
+
+function fixtureModule(work: SyncWork[]): ModuleManifest {
+  return {
+    id: '__fixture__',
+    requiresScopes: [],
+    routes: [],
+    auditEvents: [],
+    sync: { taskId: FIXTURE_TASK_ID, work: async () => work },
+  }
+}
+
+/** 用含夹具模块的注册表跑一轮 Cron（生产同一份派发逻辑）。 */
+function runScheduledWithModules(work: SyncWork[]): Promise<void> {
+  return runScheduled(env, fakeCtx(), [fixtureModule(work)])
+}
+
 describe('Cron scheduled：读游标续跑（spec §10.1）', () => {
-  it('partial 状态触发 scheduled：从游标继续，跑完标 ok', async () => {
+  it('partial 状态触发 scheduled：从游标继续，跑完标 ok（生产派发路径）', async () => {
     // 构造 partial：上一轮处理了 2 项（游标 2），剩 2 项。
+    // runId === 行 id：续跑沿用上一轮 partial 行的 id（生产 Cron 的真实形状）。
     await exec(
       env.DB,
       `INSERT INTO sync_runs (id, task, status, cursor, started_at, finished_at)
        VALUES (?, ?, ?, ?, ?, ?)`,
-      'syncZones',
-      'syncZones',
+      FIXTURE_TASK_ID,
+      FIXTURE_TASK_ID,
       'partial',
       '2',
       new Date().toISOString(),
@@ -300,30 +380,27 @@ describe('Cron scheduled：读游标续跑（spec §10.1）', () => {
       },
     }))
 
-    // 让 scheduled 用受控的 work：预算 50，足够跑完剩余 2 项。
-    // runId 与 partial 行 id 不同：续跑是新的一轮，审计行另起。
-    ;(env as unknown as Record<string, unknown>).__cfHubSyncOverride = {
-      taskId: 'syncZones',
-      runId: 'syncZones_run2',
-      budget: 50,
-      work,
-    }
-    try {
-      await triggerScheduled()
-    } finally {
-      delete (env as unknown as Record<string, unknown>).__cfHubSyncOverride
-    }
+    await runScheduledWithModules(work)
 
     // 只处理了游标之后的项（从 2 继续），没有重复处理前 2 项。
     expect(processed).toEqual(['w2', 'w3'])
-    // 续跑轮的审计行标 ok、游标清空；旧的 partial 行保留为历史。
-    const row = await runRow('syncZones_run2')
+    // 关键回归（Critical 1）：审计行 UPSERT 到同一 id，标 ok 而非 failed。
+    const row = await runRow(FIXTURE_TASK_ID)
     expect(row!.status).toBe('ok')
     expect(row!.cursor).toBeNull()
+    // 锁已释放。
+    expect(await runRow(GLOBAL_LOCK_ROW_ID)).toBeUndefined()
+  })
+
+  it('真实 scheduled handler 空跑：注册表为空时不建行、不报错', async () => {
+    // 走 Worker 默认导出的 scheduled（生产入口），验证 handler 接线正确。
+    await triggerScheduled()
+    const rows = await query<{ n: number }>(env.DB, 'SELECT COUNT(*) AS n FROM sync_runs')
+    expect(rows[0]!.n).toBe(0)
   })
 
   it('无 partial 任务时 scheduled 空跑：不建行、不报错', async () => {
-    await triggerScheduled()
+    await runScheduledWithModules([])
     const rows = await query<{ n: number }>(env.DB, 'SELECT COUNT(*) AS n FROM sync_runs')
     expect(rows[0]!.n).toBe(0)
   })
@@ -335,25 +412,33 @@ describe('Cron scheduled：读游标续跑（spec §10.1）', () => {
       env.DB,
       `INSERT INTO sync_runs (id, task, status, cursor)
        VALUES (?, ?, ?, ?)`,
-      'syncZones',
-      'syncZones',
+      FIXTURE_TASK_ID,
+      FIXTURE_TASK_ID,
       'partial',
       '0',
     )
     const processed: string[] = []
-    ;(env as unknown as Record<string, unknown>).__cfHubSyncOverride = {
-      taskId: 'syncZones',
-      budget: 50,
-      work: [{ key: 'w0', run: async () => { processed.push('w0') } }],
-    }
-    try {
-      await triggerScheduled()
-    } finally {
-      delete (env as unknown as Record<string, unknown>).__cfHubSyncOverride
-    }
+    const work: SyncWork[] = [{ key: 'w0', run: async () => { processed.push('w0') } }]
+
+    await runScheduledWithModules(work)
 
     // 没跑任何工作项；partial 行原样保留（没被改成 ok/running）。
     expect(processed).toEqual([])
-    expect((await runRow('syncZones'))!.status).toBe('partial')
+    expect((await runRow(FIXTURE_TASK_ID))!.status).toBe('partial')
+  })
+
+  it('未注册 task 的 partial 行被跳过（不阻塞其它任务、不报错）', async () => {
+    await exec(
+      env.DB,
+      `INSERT INTO sync_runs (id, task, status, cursor)
+       VALUES (?, ?, ?, ?)`,
+      'orphan',
+      'no-such-module',
+      'partial',
+      '0',
+    )
+    // 夹具注册的是 FIXTURE_TASK_ID，库里这行是别的 task → 跳过。
+    await runScheduledWithModules([])
+    expect((await runRow('orphan'))!.status).toBe('partial')
   })
 })

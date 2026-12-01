@@ -56,8 +56,10 @@ export interface RouteDef {
  * 约束；耗尽则标 `partial` 并留游标，下轮续跑。
  *
  * 两种用法：
- * - `work(cursor)`：返回本轮工作项列表（推荐）。runner 逐项执行、逐项扣减预算、
- *   耗尽标 partial 留游标——续跑与预算控制由 runner 统一负责。
+ * - `work()`：返回**完整**工作项列表（推荐）。runner 按游标从 `work[cursor]` 起
+ *   逐项执行、逐项扣减预算、耗尽标 partial 留游标——续跑与预算控制由 runner 统一
+ *   负责。**不要**在 `work` 里自行按游标切片：runner 已经按游标定位，切片会双重
+ *   跳过。
  * - `run()`：整段执行体（无逐项游标）。适合不可切分的短任务。
  *
  * 二者至少声明一个；`work` 优先。
@@ -67,8 +69,11 @@ export interface SyncTaskDef {
   taskId: string
   /** 整段执行体（无逐项游标）。 */
   run?: () => Promise<void>
-  /** 返回从 `cursor`（已处理项数）起的工作项列表。 */
-  work?: (cursor: number) => Promise<SyncWorkItem[]>
+  /**
+   * 返回**完整**工作项列表（不是从游标切片后的子列表）。
+   * runner 从 `work[cursor]` 开始迭代；`cursor` 是已处理项数。
+   */
+  work?: () => Promise<SyncWorkItem[]>
 }
 
 /** 同步工作项：`key` 用于诊断/可读性，`run` 内部自行扣减预算。 */
