@@ -41,9 +41,9 @@ export async function exec(
  * 变更整体回滚"；内存 store 让 `batch` 真正具备事务语义（任一语句失败则前面写
  * 入的一条都不留），断言的是行为而不是 mock 调用次数。
  *
- * 支持的语句形状刻意收窄到测试用得到的那几条（`zones`/`audit` 的 INSERT、
- * 全列 `SELECT`、`SELECT COUNT(*)`、以及 `DELETE FROM <table>` 清表），不是
- * 通用 SQL 引擎。
+ * 支持的语句形状刻意收窄到测试用得到的那几条（`accounts`/`zones`/`audit` 的
+ * INSERT、全列 `SELECT`、`SELECT <列> … WHERE id = ?`、`SELECT COUNT(*)`、以及
+ * `DELETE FROM <table>` 清表），不是通用 SQL 引擎。
  */
 export interface MemoryDbOptions {
   /**
@@ -97,6 +97,7 @@ export function createMemoryDb(options: MemoryDbOptions = {}): MemoryDb {
 
   /** 建测试用表（等价于迁移建表）。 */
   function defineSchema(): void {
+    define('accounts', ['id', 'name', 'cf_account_id', 'token_cipher', 'nonce', 'scopes', 'scopes_probed_at'])
     define('zones', ['account_id', 'zone_id', 'name', 'status'])
     define('audit', ['ts', 'jti', 'account', 'action', 'target', 'result', 'request_id'])
   }
@@ -134,6 +135,25 @@ export function createMemoryDb(options: MemoryDbOptions = {}): MemoryDb {
       t.rows.length = 0
       return []
     }
+    // UPDATE <表> SET <列> = ?[, <列> = ?] WHERE <列> = ?（单条件、? 占位符）。
+    // 同样只支持这一个形状：测试用它改一行（如换掉密文），不是通用 SQL 引擎。
+    const update = /^UPDATE (\w+) SET ([A-Za-z0-9_, =?]+) WHERE (\w+) = \?$/i.exec(text)
+    if (update !== null) {
+      const t = tables.get(update[1]!)
+      if (t === undefined) throw new Error(`memory-db 未定义的表: ${update[1]}`)
+      const sets = update[2]!.split(',').map((s) => s.trim())
+      const cols = sets.map((s) => /^(\w+) = \?$/.exec(s)![1]!)
+      const whereCol = update[3]!
+      // 绑定参数顺序：先 SET 的值，最后才是 WHERE 的值。
+      const whereValue = args[args.length - 1] ?? null
+      for (const row of t.rows) {
+        if (row[whereCol] !== whereValue) continue
+        cols.forEach((c, i) => {
+          row[c] = args[i] ?? null
+        })
+      }
+      return []
+    }
     const count = /^SELECT COUNT\(\*\)(?: AS (\w+))? FROM (\w+)$/i.exec(text)
     if (count !== null) {
       const t = tables.get(count[2]!)
@@ -141,13 +161,19 @@ export function createMemoryDb(options: MemoryDbOptions = {}): MemoryDb {
       countCol = count[1] ?? 'n'
       return [[t.rows.length]]
     }
-    // 全列 SELECT（测试只用来读回整行做断言）。
-    const select = /^SELECT ([A-Za-z0-9_, ]+) FROM (\w+)$/i.exec(text)
+    // SELECT（测试用来读回整行做断言），可选 `WHERE id = ?` 单条件过滤。
+    // 只支持这一个条件形状：调用方拼更复杂的 WHERE 就该去用真 D1，而不是扩这个引擎。
+    const select = /^SELECT ([A-Za-z0-9_, ]+) FROM (\w+)(?: WHERE (\w+) = \?)?$/i.exec(text)
     if (select !== null) {
       const cols = select[1]!.split(',').map((c) => c.trim())
       const t = tables.get(select[2]!)
       if (t === undefined) throw new Error(`memory-db 未定义的表: ${select[2]}`)
-      return t.rows.map((row) => cols.map((c) => row[c] ?? null))
+      const whereCol = select[3]
+      const rows =
+        whereCol === undefined
+          ? t.rows
+          : t.rows.filter((row) => row[whereCol] === (args[0] ?? null))
+      return rows.map((row) => cols.map((c) => row[c] ?? null))
     }
     throw new Error(`memory-db 不支持的语句: ${text}`)
   }

@@ -1,0 +1,112 @@
+/**
+ * CF 集成客户端（spec §7.2、§8；plan Task 11）。
+ *
+ * 唯一的 CF 出口。形状刻意是"解密 → 请求 → 即弃"：
+ *
+ *   cfRequest(db, key, account, path, init)
+ *     → 读 accounts 行拿密文 → decryptToken 得到明文
+ *     → fetch(Authorization: Bearer <明文>)
+ *     → finally 把明文变量置空（"即弃"）
+ *     → 返回原始 Response（非 2xx 也原样返回，分类交给调用方）
+ *
+ * 不变量（A1 的落点，spec §7.2）：
+ * - 明文**只在发请求那一瞬间存在**：不缓存到模块层（无 memo、无 map）、不写日志、
+ *   不进错误链、不回显。本文件没有 `console.*`；抛出的 `CfError` 消息是固定串 +
+ *   状态码，且**不挂 `cause`**——底层 fetch 的错误对象可能带请求头（含明文），
+ *   挂上去就等于把明文塞进错误链。
+ * - 解密失败**不降级、不跳过**：`DecryptError` 原样往上抛，记一条
+ *   `token.decrypt_failed` 审计（可能是密钥轮换或篡改，spec §7.2"高声失败并记审计"）。
+ *   审计只含账号 id 与固定动作名，不含密文/明文。
+ * - 账号行缺失同样高声失败（`CfError('other', null)`）：静默跳过会让"账号被删了"
+ *   伪装成"这个账号没有 zone"。
+ * - 非 2xx 不抛：调用方（Task 12/13）要拿 `Response` 判 `classifyError` 并记账。
+ */
+
+import { decryptToken } from '../../crypto/token'
+import { query } from '../../db/client'
+import { writeAudit } from '../../services/audit'
+import { CfError } from './errors'
+
+/** CF API 基址。 */
+export const CF_API_BASE = 'https://api.cloudflare.com/client/v4'
+
+/** 账号行里本模块要读的列（`accounts`，spec §11）。 */
+interface AccountRow {
+  token_cipher: string
+}
+
+/** 调用方给的账号定位信息。`rowId` 是 D1 行 id（AAD 绑定它），`accountId` 只用于审计。 */
+export interface CfAccountRef {
+  /** `accounts.id`（解密 AAD）。 */
+  rowId: string
+  /** 账号展示 id（审计 `account` 列）。 */
+  accountId: string
+}
+
+/** 透传给 `fetch` 的初始化项；`headers` 会被本模块追加认证头。 */
+export type CfRequestInit = Omit<RequestInit, 'headers'> & {
+  headers?: HeadersInit
+}
+
+/**
+ * 发一次 CF API 请求。
+ *
+ * @param db D1 绑定（生产是 `env.DB`）；只读 `accounts`。
+ * @param key `TOKEN_ENC_KEY` 导入的 AES-256-GCM 密钥。
+ * @param account 账号定位信息。
+ * @param path 以 `/` 开头的 API 路径，可带查询串（如 `/zones?per_page=50`）。
+ * @param init 透传的 fetch 选项（method / body / 额外 header）。
+ * @returns 原始 `Response`；**非 2xx 也返回**，调用方用 `classifyError` 分类。
+ * @throws {DecryptError} 解密失败（不降级、不跳过；已记 `token.decrypt_failed` 审计）。
+ * @throws {CfError} 账号行不存在，或网络层失败（消息与 cause 链均不含明文）。
+ */
+export async function cfRequest(
+  db: D1Database,
+  key: CryptoKey,
+  account: CfAccountRef,
+  path: string,
+  init: CfRequestInit = {},
+): Promise<Response> {
+  // 1) 取密文。账号行不存在 = 配置/数据不一致，高声失败（不静默跳过账号）。
+  const rows = await query<AccountRow>(
+    db,
+    'SELECT token_cipher FROM accounts WHERE id = ?',
+    account.rowId,
+  )
+  const row = rows[0]
+  if (row === undefined) {
+    throw new CfError('other', null)
+  }
+
+  // 2) 解密。失败不降级、不跳过：记审计后原样抛 DecryptError（spec §7.2）。
+  let plaintext: string
+  try {
+    plaintext = await decryptToken(key, account.rowId, row.token_cipher)
+  } catch (err) {
+    // 审计只含账号 id 与固定动作名：不含密文、不含明文、不含底层错误。
+    await writeAudit(db, {
+      jti: null,
+      account: account.accountId,
+      action: 'token.decrypt_failed',
+      target: null,
+      result: 'failed',
+      request_id: null,
+    })
+    throw err
+  }
+
+  // 3) 发请求：明文只在这一行出现。
+  try {
+    const headers = new Headers(init.headers)
+    headers.set('authorization', `Bearer ${plaintext}`)
+    headers.set('content-type', 'application/json')
+    return await fetch(`${CF_API_BASE}${path}`, { ...init, headers })
+  } catch {
+    // 网络层失败：抛固定串的 CfError，**不挂 cause**——底层错误可能带请求头（含明文），
+    // 挂上去就是把明文塞进错误链（A1）。
+    throw new CfError('other', null)
+  } finally {
+    // 4) 即弃：明文变量出作用域前抹掉引用，不留给调用方、不进模块层缓存。
+    plaintext = ''
+  }
+}
