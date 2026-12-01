@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "description": "跨账号 Cloudflare 管理控制台（单 Worker，自部署）",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",

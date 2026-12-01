@@ -1,0 +1,77 @@
+# CI：红灯禁止发布（plan Task 15）。
+#
+# 顺序刻意的：先 typecheck + 全量测试，绿了才碰 D1 与线上 Worker。
+# 测试跑在真实 workerd 里（Miniflare 本地模拟，remoteBindings: false），
+# 完全离线、不需要任何 CF 凭据——故 PR 阶段就能拦住回归。
+#
+# 需要的 GitHub Secrets（Settings → Secrets and variables → Actions）：
+#   CLOUDFLARE_API_TOKEN   —— 建议最小权限：Account → D1 → Edit、Workers Scripts → Edit
+#   CLOUDFLARE_ACCOUNT_ID
+# 4 个应用 secret（SESSION_SECRET / TOKEN_ENC_KEY / ADMIN_USERNAME /
+# ADMIN_PASSWORD_HASH）不进 GitHub Secrets：它们由 `wrangler secret bulk`
+# 直接写进 Worker（见 README「GitHub Actions」一节），仓库与 CI 日志里都不出现。
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  # 同一分支只跑一个部署；PR 用 PR 号，避免互相取消。
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: 测试与类型检查
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - run: npm ci
+
+      # 类型检查含 test/ 自己的 tsconfig（见 package.json 的 typecheck 脚本）。
+      - name: 类型检查
+        run: npm run typecheck
+
+      # 全量测试（真 workerd + 真 D1）。红即失败，后续步骤不执行。
+      - name: 测试
+        run: npm test
+
+  deploy:
+    name: 迁移与部署
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - run: npm ci
+
+      # D1 迁移先于部署：Worker 起来时表必须已存在（fail-closed 的启动校验之后
+      # 就是查 accounts/zones 等表，缺表会把每个请求都变成 500）。
+      # 非交互环境 wrangler 会跳过确认（仍会做备份），故不需要 -y。
+      - name: 应用 D1 迁移
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: d1 migrations apply cf-hub --remote
+
+      - name: 部署 Worker
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: deploy
