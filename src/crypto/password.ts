@@ -9,7 +9,7 @@
  * 不变量：
  * - 密码明文只在调用期间以 `Uint8Array`/字符串存在，不落盘、不进日志、不进错误链。
  * - 校验失败一律返回 `false`（不抛、不降级）：登录层据此拒绝，不因畸形 hash 变 500。
- * - 本模块不读 env、不写 D1；`ADMIN_PASSWORD_HASH` 由调用方（Task 7 登录）传入。
+ * - 本模块不读 env、不写 D1；管理员口令 hash（meta 里的 `adminPasswordHash`）由调用方（登录）传入。
  */
 
 /** PBKDF2 迭代次数。OWASP 2023 对 PBKDF2-SHA256 的建议下限是 600k。 */

@@ -12,7 +12,7 @@
 - **一屏看全** - 所有账号的 Zone 与自定义域同页展示，不用在 4 个 Dashboard 之间来回切
 - **读缓存不打 API** - 页面只读 D1，列全部账号的 Zone 消耗 0 次 Cloudflare API
 - **写操作收口** - 二次确认 → CF 调用 → 变更 + 审计同一事务，模块碰不到 D1
-- **仓库无密钥** - clone 后设 4 个 secret 即可运行，fail-closed，缺一个就拒绝服务
+- **仓库无密钥** - `npm run setup` 一键部署，只需设 1 个 secret，fail-closed，缺了就拒绝服务
 
 ## 目录
 
@@ -89,24 +89,31 @@
 
 ## 快速开始
 
-[![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https%3A%2F%2Fgithub.com%2Fvfhky%2Fcf-hub)
-
-一键部署会拉起 Worker 并引导绑定 D1 / KV。部署完成后仍需设置 4 个 secret 并跑一次迁移：
+本地一条命令拉起线上（建库 → 建 KV → 写回 id → 迁移 → 部署），全程不碰密钥：
 
 ```bash
 git clone https://github.com/vfhky/cf-hub && cd cf-hub
 npm ci
-cp .env.example .dev.vars      # 填成自己的随机值
-npx wrangler d1 create cf-hub  # 把返回的 id 填进 wrangler.toml
-npx wrangler kv namespace create RATE_LIMIT   # 同上
-npx wrangler d1 migrations apply cf-hub --remote
-npx wrangler secret bulk .dev.vars && rm .dev.vars
-npx wrangler deploy
+npm run setup          # 自动建 D1/KV、写回 wrangler.toml、跑迁移、部署；最后提示你输口令
 ```
+
+`npm run setup` 跑完会提示你用 `npx wrangler secret put TOKEN_PASSPHRASE` 亲自设口令
+（脚本绝不自动写），然后浏览器打开打印出的地址——首次访问跳 `/setup` 设管理员用户名密码，
+之后用 `/login` 登录。想用一键按钮 / Workers Builds / GitHub Actions 部署见「部署方式」。
 
 ## 部署方式
 
-两条路径都支持，可同时存在。`wrangler.toml` 提交进仓库且保持有效，两条路径都读它。
+三条路径可任选其一，也可同时存在。`wrangler.toml` 提交进仓库且保持有效，三条路径都读它。
+无论哪条，应用 secret 都只有 `TOKEN_PASSPHRASE` 这一个，且**只在你手里**（不进仓库、不进 CI 日志）。
+
+### 一键按钮
+
+点下面按钮，Cloudflare 会拉起 Worker 并引导绑定 D1 / KV：
+
+[![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https%3A%2F%2Fgithub.com%2Fvfhky%2Fcf-hub)
+
+部署完成后到 Worker 的 Settings → Variables and Secrets → Add → Secret 加 `TOKEN_PASSPHRASE`，
+再跑一次 `npx wrangler d1 migrations apply cf-hub --remote`，然后访问 `/setup`。
 
 ### Workers Builds
 
@@ -114,12 +121,13 @@ Cloudflare Dashboard → Workers & Pages → 你的 Worker → Settings → Buil
 
 Build command 留空；Deploy command 用 `npx wrangler deploy`，或
 `npm test && npm run typecheck && npx wrangler deploy` 把测试设成门禁。
-4 个 secret 在 Settings → Variables and Secrets → Add → Secret 逐个加。
+那 1 个 secret 在 Settings → Variables and Secrets → Add → Secret 加 `TOKEN_PASSPHRASE`。
+首次需先建好 D1/KV 并把 id 填进 `wrangler.toml`（本地 `npm run setup` 可代劳，或手填）。
 
 ### GitHub Actions
 
 `.github/workflows/deploy.yml` 的顺序是 `npm test` → `npm run typecheck` →
-`wrangler d1 migrations apply` → `wrangler deploy`，红灯即拦住发布。
+建 D1/KV（幂等）→ `wrangler d1 migrations apply` → `wrangler deploy`，红灯即拦住发布。
 
 需要在仓库 Settings → Secrets and variables → Actions 配两个 secret：
 
@@ -130,23 +138,28 @@ Build command 留空；Deploy command 用 `npx wrangler deploy`，或
 
 ## 配置
 
-配置面已收口到单个 `TOKEN_PASSPHRASE`（部署简化）：账号 Token 的加密密钥由口令 +
-每部署随机盐派生（盐/校验值落 D1 的 meta 表），会话密钥、管理员凭据由首次运行向导
-`/setup` 写入 meta。故不再需要 `SESSION_SECRET` / `TOKEN_ENC_KEY` / `ADMIN_USERNAME` /
+配置面已收口到**唯一一个 secret**：`TOKEN_PASSPHRASE`。账号 Token 的加密密钥由口令 + 每部署随机盐
+派生（PBKDF2，盐与校验值落 D1 的 `meta` 表，**密钥本身绝不落盘**）；会话密钥、管理员凭据由首次
+运行向导 `/setup` 写入 `meta`。故不再需要 `SESSION_SECRET` / `TOKEN_ENC_KEY` / `ADMIN_USERNAME` /
 `ADMIN_PASSWORD_HASH` 四个 secret。
 
-`TOKEN_PASSPHRASE` 不进仓库。缺失、或为空/纯空白，即拒绝服务（fail-closed）：Worker 对每个
-请求先校验配置，不挂路由、不打 CF，返回 503「配置错误」。
+| 配置项 | 类型 | 位置 | 用途 | 泄露 / 缺失后果 |
+| --- | --- | --- | --- | --- |
+| `TOKEN_PASSPHRASE` | **唯一 secret** | Worker secret（`wrangler secret put`） | 派生账号 Token 的 AES 密钥 | 泄露 = 可解密全部账号 Token；缺失/空 = 拒绝服务（fail-closed），每个请求返回 503 |
+| `SUBREQUEST_BUDGET` | 非密钥 | `wrangler.toml` 的 `[vars]` | 每请求 CF subrequest 上限（默认 50 免费档，付费改 1000，代码不分叉） | 非敏感；设 0 或非整数会被拒（配置错误） |
 
-| Secret | 格式 | 生成 | 泄露后果 |
-| --- | --- | --- | --- |
-| `TOKEN_PASSPHRASE` | 任意非空字符串 | `openssl rand -base64 32` | 可解密全部账号 Token |
+`TOKEN_PASSPHRASE` 不进仓库，只在派生密钥那一瞬存在，不落盘、不进日志、不进错误链。它可以是
+记得住的一句长口令（PBKDF2 不限长度），也可 `openssl rand -base64 32` 随机生成。
 
-口令只在派生密钥那一瞬存在，不落盘、不进日志、不进错误链。首次部署访问 `/setup` 创建管理员
-凭据（写入 meta），之后登录页可用。
+**故 D1 泄露 ≠ Token 泄露**：账号 Token 的密文虽在 D1，但解密密钥由口令派生、从不落库——只有
+`meta` 里的盐与校验值（非密钥）泄露，没有口令就解不开任何 Token。
 
-非密钥配置在 `wrangler.toml`：`SUBREQUEST_BUDGET`（默认 50 免费档，付费部署改 1000，
-代码不分叉）与 Cron 表达式。
+> **免费档 CPU 提示**：账号 Token 的 AES 密钥按口令 + 盐派生（PBKDF2 600k 迭代）。冷启动落到
+> 全新 isolate 时缓存为空，需跑 **1 次**派生；口令输错会多跑 **1 次**（共 2 次）后返回 503；
+> 同 isolate 的热路径/重复调用命中缓存，**0 次**派生。
+
+首次部署访问 `/setup` 创建管理员凭据（写入 `meta`），之后登录页可用。非密钥配置（`SUBREQUEST_BUDGET`
+与 Cron 表达式）都在 `wrangler.toml`。
 
 ## 安全
 

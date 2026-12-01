@@ -131,8 +131,8 @@ function failureHtml(kind: string): string {
 /**
  * 构造 Zone 路由。
  *
- * 依赖经参数注入（不读 env）：`TOKEN_ENC_KEY` 与预算由 `index.ts` 从已校验的
- * `Config` 传入，本模块拿不到别的配置。
+ * 依赖经参数注入（不读 env）：账号 Token 的 AES 密钥（由 `TOKEN_PASSPHRASE` 派生）
+ * 与预算由 `index.ts` 从已校验的 `Config` 传入，本模块拿不到别的配置。
  */
 export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Variables: Variables }> {
   const { db, tokenEncKey, subrequestBudget } = options

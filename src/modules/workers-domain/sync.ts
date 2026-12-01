@@ -150,7 +150,7 @@ export const syncWorkerDomains: SyncTaskDef = {
  */
 export interface WorkerDomainSyncRuntime {
   db: D1Database
-  /** `TOKEN_ENC_KEY` 导入的 AES 密钥（`cfRequest` 解密用）。 */
+  /** 由 `TOKEN_PASSPHRASE` 派生的 AES 密钥（`cfRequest` 解密用）。 */
   key: CryptoKey
 }
 

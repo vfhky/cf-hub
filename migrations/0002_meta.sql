@@ -5,8 +5,8 @@
 --   * Token 加密用的盐（encKeySalt）与口令校验值（encKeyCheck）
 --   * 管理员用户名（adminUsername）与口令 hash（adminPasswordHash）
 --
--- 账号 Token 的加密密钥**不在这里**——它来自 secret（TOKEN_ENC_KEY），
--- 缺任一必需 secret 即拒绝服务（fail-closed），绝不落库、绝不默认放行。
+-- 账号 Token 的加密密钥**不在这里**——它由 TOKEN_PASSPHRASE + 本表的盐派生
+-- （缺该 secret 即拒绝服务，fail-closed），密钥本身绝不落库、绝不默认放行。
 --
 -- 约定：key 为主键，value 一律 TEXT；时间/盐/hash 等编码后以字符串存。
 -- 迁移文件只允许 DDL，不含任何密钥。

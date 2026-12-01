@@ -58,7 +58,7 @@ export type CfRequestInit = Omit<RequestInit, 'headers'> & {
  * 发一次 CF API 请求。
  *
  * @param db D1 绑定（生产是 `env.DB`）；只读 `accounts`。
- * @param key `TOKEN_ENC_KEY` 导入的 AES-256-GCM 密钥。
+ * @param key 由 `TOKEN_PASSPHRASE` 派生的 AES-256-GCM 密钥（`getEncKey`）。
  * @param account 账号定位信息。
  * @param path 以 `/` 开头的 API 路径，可带查询串（如 `/zones?per_page=50`）。
  * @param init 透传的 fetch 选项（method / body / 额外 header）。

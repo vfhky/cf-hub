@@ -2,8 +2,8 @@
  * 元数据层：meta 表的读写与"首次启动是否完成"判定（spec §11；plan Task 1）。
  *
  * meta 存的是**非密钥的运行时配置**（盐、口令校验值、管理员用户名与 hash、
- * 会话密钥）。账号 Token 的加密密钥不在这里——它来自 secret，缺任一必需
- * secret 即拒绝服务（fail-closed），绝不落库。
+ * 会话密钥）。账号 Token 的加密密钥不在这里——它由 `TOKEN_PASSPHRASE` + 本表的
+ * 盐派生（缺该 secret 即拒绝服务，fail-closed），密钥本身绝不落库。
  *
  * 写操作走裸 prepared statement（`?` 绑定，绝不拼接 SQL），与 `db/client.ts`
  * 的两个原语一致，不引入第三套。
@@ -119,7 +119,7 @@ export interface SetupCredentials {
  * 自造 `sessionSecret`——把密钥生成与写入绑在一处，杜绝"写了两行忘了第三行"。
  *
  * 不变量：
- * - 只写非密钥的运行时配置；账号 Token 的加密密钥来自 secret，绝不落库（fail-closed）。
+ * - 只写非密钥的运行时配置；账号 Token 的加密密钥由 `TOKEN_PASSPHRASE` 派生，绝不落库（fail-closed）。
  * - key 一律用 `META_KEYS` 常量，不写字面量。
  */
 export async function writeSetupCredentials(

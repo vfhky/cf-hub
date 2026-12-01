@@ -11,7 +11,7 @@
  * 判定（续期必换 `jti`）。
  *
  * 不变量：
- * - 本模块不读 env；`SESSION_SECRET` 由 `index.ts` 从已校验的 `Config` 传入。
+ * - 本模块不读 env；会话签名密钥由 `index.ts` 从 meta 取出（`getSessionSecret`）传入。
  * - 跳转用 302 + `location: /login`，不含任何会话内容。
  * - 放行分支在 `await next()` 之后重设 Cookie（若续期），不影响下游响应。
  * - 校验过的载荷（含 `jti`）写进上下文变量 `session`：下游路由（审计 `jti`、
@@ -46,7 +46,7 @@ export function readSessionCookie(cookieHeader: string | undefined): string | nu
 export interface AuthMiddlewareOptions {
   /** D1 绑定。 */
   db: D1Database
-  /** 已校验配置里的 `SESSION_SECRET`。 */
+  /** 从 meta 取出的会话签名密钥（`getSessionSecret`）。 */
   sessionSecret: string
 }
 

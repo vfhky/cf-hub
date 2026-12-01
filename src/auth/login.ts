@@ -1,7 +1,7 @@
 /**
  * 登录路由 + 限流（spec §7.4、§11、§12；plan Task 7）。
  *
- * 登录模式：用户名 + 密码。用户名与 `ADMIN_USERNAME` 常数时间比较，密码走
+ * 登录模式：用户名 + 密码。用户名与 meta 里的 `adminUsername` 常数时间比较，密码走
  * `verifyPassword`（PBKDF2-SHA256，Task 5）。两者任一不过一律 401，响应体
  * 完全相同——不泄露"用户名是否存在"（防 A2 用户名枚举）。
  *
@@ -123,11 +123,11 @@ function loginFailedResponse(): Response {
 export interface LoginRouteOptions {
   /** KV 绑定（限流计数）。 */
   kv: KVNamespace
-  /** 已校验配置里的 `ADMIN_USERNAME`。 */
+  /** 从 meta 读出的管理员用户名（`/setup` 写入）。 */
   adminUsername: string
-  /** 已校验配置里的 `ADMIN_PASSWORD_HASH`。 */
+  /** 从 meta 读出的管理员口令 hash（`/setup` 写入）。 */
   adminPasswordHash: string
-  /** 已校验配置里的 `SESSION_SECRET`。 */
+  /** 从 meta 读出的会话签名密钥（`getSessionSecret`）。 */
   sessionSecret: string
   /** D1 绑定。 */
   db: D1Database

@@ -107,7 +107,7 @@ export interface ModuleManifest {
  * 挂载模块时注入的依赖（模块不读 env，依赖由 `index.ts` 传入）。
  *
  * **窄注入**，与 `LoginRouteOptions`（`src/auth/login.ts`）同一风格：只给模块用
- * 得到的东西，绝不整个 `Config` 递进去。`TOKEN_ENC_KEY`、`ADMIN_PASSWORD_HASH`
+ * 得到的东西，绝不整个 `Config` 递进去。`TOKEN_PASSPHRASE`、管理员口令 hash
  * 是认证/加密专属，模块没有任何用途——按最小权限给，模块也就拿不到、泄不出去。
  *
  * 同步路径要用的 `kv` / `budget` 不在本接口里：Task 10 的 `runSync` 自己接
