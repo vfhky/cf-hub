@@ -23,6 +23,7 @@ import {
   compareConfirmToken,
   redact,
   type MutationRequest,
+  type MutationOutcome,
 } from '../../src/services/mutation'
 import { writeAudit, auditInsertStatement } from '../../src/services/audit'
 
@@ -41,7 +42,7 @@ async function applyZone(
   ctx: { db: D1Database },
   req: MutationRequest,
   cf: (req: unknown) => Promise<unknown> = cfCall,
-) {
+): Promise<MutationOutcome> {
   const cfResult = (await cf(req)) as { ok: boolean; status: number; code: number }
   return {
     statements: [
@@ -163,8 +164,9 @@ describe('二次确认 token 校验（先于任何 CF 调用）', () => {
 
 describe('CF 成功但 D1 事务失败（spec §7.6：不反向调 CF）', () => {
   it('CF 成功但 D1 事务失败：记 failed 审计，不反向调 CF', async () => {
-    // failFirstBatch → 变更+审计那个事务整体失败（zones 一条都不留）。
-    db = createMemoryDb({ failFirstBatch: true })
+    // failStatementAt: 2 → 变更语句已写进表，第 2 条（审计）失败 → 走快照恢复。
+    // 故 `zoneCount() === 0` 是**回滚的结果**，不是"变更从未写入"。
+    db = createMemoryDb({ failStatementAt: 2 })
     db.defineSchema()
     const result = await runMutation(req(), applyZone, { cfReverseCall })
 
@@ -179,30 +181,98 @@ describe('CF 成功但 D1 事务失败（spec §7.6：不反向调 CF）', () =>
     expect(failed[0]!.request_id).toBe('req_test_1')
     // 反向调用 CF 撤销：一次都没有（反向可能失败且不幂等，不是真正撤销）。
     expect(cfReverseCall).toHaveBeenCalledTimes(0)
-    // D1 侧变更随事务回滚，不留半成品。
+    // 变更确实被回滚了：先确认它写进去过（否则断言无意义）。
     expect(await zoneCount()).toBe(0)
     // 管线以失败收场，返回错误片段而非成功片段。
     expect(result.status).toBe('failed')
+    expect(result.auditFailed).toBe(false)
+  })
+
+  it('回滚真的发生：变更语句先写入、审计失败后被撤销（非"从未写入"）', async () => {
+    // 只让第 1 条（变更）成功、第 2 条（审计）失败：若没回滚，zone 会留下 1 行。
+    db = createMemoryDb({ failStatementAt: 2 })
+    db.defineSchema()
+    // 对照：同一条变更语句单独跑（不经 batch）会留下 1 行，证明语句本身是有效的。
+    const control = createMemoryDb()
+    control.defineSchema()
+    await control.batch([control.prepare('INSERT INTO zones (account_id) VALUES (?)').bind('acct_1')])
+    const controlRows = await query<{ n: number }>(control, 'SELECT COUNT(*) AS n FROM zones')
+    expect(controlRows[0]!.n).toBe(1)
+
+    await runMutation(req(), applyZone)
+
+    // 目标库：变更写进去过，但因审计失败而整体回滚 → 0 行。
+    const rows = await query<{ n: number }>(db, 'SELECT COUNT(*) AS n FROM zones')
+    expect(rows[0]!.n).toBe(0)
+    // 只有补记的 failed 审计（自动提交，不在那个回滚的事务里）。
+    const audits = await auditRows()
+    expect(audits).toHaveLength(1)
+    expect(audits[0]!.result).toBe('failed')
+  })
+
+  it('补记 failed 审计也失败时：不静默——auditFailed 标记 + console.error 带请求 ID', async () => {
+    // 变更+审计的事务失败（第 2 条），且补记的 failed 审计同样失败。
+    db = createMemoryDb({ failStatementAt: 2, failAuditWrites: true })
+    db.defineSchema()
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    const result = await runMutation(req(), applyZone)
+
+    expect(result.status).toBe('failed')
+    // 关键：失败被显式暴露，而不是静默吞掉。
+    expect(result.auditFailed).toBe(true)
+    expect(errSpy).toHaveBeenCalled()
+    const logged = errSpy.mock.calls.map((c) => c.join(' ')).join('\n')
+    // 日志只带请求 ID 与固定串，绝不含 entry 内容。
+    expect(logged).toContain('req_test_1')
+    expect(logged.includes('zone_1')).toBe(false)
+    errSpy.mockRestore()
   })
 
   it('failed 审计带请求 ID，且不记 Token / Cookie / 密码 / 二次确认 token', async () => {
+    // 关键：把**密钥形态的串喂进 cfSummary / target**，让断言真正覆盖 redact
+    // 路径——若删掉 redact，这些值会原样落库，测试即失败（不是恒真断言）。
     const secretish = {
       confirmToken: 'confirm-secret-value',
       cookie: '__Host-cfhub=payload.sig',
       password: 'correct horse battery staple',
       token: 'cf-token-plaintext',
     }
-    // 重建为事务失败的 D1：走 failed 审计路径。
-    db = createMemoryDb({ failFirstBatch: true })
+    const applyLeaky = async (ctx: { db: D1Database }, r: MutationRequest) => ({
+      statements: [
+        ctx.db
+          .prepare(
+            `INSERT INTO zones (account_id, zone_id, name, status, assigned_ns, custom_domain_count, synced_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .bind(r.account!, 'zone_1', 'example.com', 'active', 'ns1.example.net', 0, new Date().toISOString()),
+      ],
+      audit: { action: 'zone.create', target: 'zone_1', result: 'ok' as const },
+      // 密钥形态：key=value / key: value / JSON 三种都在 redact 覆盖范围内。
+      cfSummary: `token=${secretish.token}; password: ${secretish.password}; {"cookie":"${secretish.cookie}"}`,
+      html: 'ok',
+    })
+
+    // 重建为事务失败的 D1：走 failed 审计路径（摘要并入 target）。
+    db = createMemoryDb({ failStatementAt: 2 })
     db.defineSchema()
-    await runMutation(req({ confirmToken: secretish.confirmToken, expectedConfirmToken: secretish.confirmToken }), applyZone)
+    await runMutation(
+      req({ confirmToken: secretish.confirmToken, expectedConfirmToken: secretish.confirmToken }),
+      applyLeaky,
+    )
 
     const rows = await auditRows()
     const serialized = JSON.stringify(rows)
     for (const needle of Object.values(secretish)) {
       expect(serialized.includes(needle), `审计不得包含 ${needle}`).toBe(false)
     }
-    expect(rows.every((r) => r.request_id === 'req_test_1')).toBe(true)
+    // 确认走的是 failed 路径（摘要确实经过了 redact）。
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.result).toBe('failed')
+    expect(rows[0]!.request_id).toBe('req_test_1')
+    // 摘要里的非敏感部分保留（status/code），敏感值变 [redacted]。
+    expect(rows[0]!.target).toContain('[redacted]')
+    expect(rows[0]!.target).not.toContain('cf-token-plaintext')
   })
 })
 
@@ -241,7 +311,7 @@ describe('正常路径：变更 + 审计同事务写入', () => {
   it('二次确认通过 + CF 返回 ok:false → 记 failed 审计，不反向调 CF', async () => {
     const cfNotOk = vi.fn(async (_req: unknown) => ({ ok: false, status: 403, code: 9109 }))
     // 模块侧：CF 未成功 → 不产出变更语句，只报 failed。
-    const applyNotOk = async (ctx: { db: D1Database }, r: MutationRequest) => {
+    const applyNotOk = async (ctx: { db: D1Database }, r: MutationRequest): Promise<MutationOutcome> => {
       const cfResult = (await cfNotOk(r)) as { ok: boolean; status: number; code: number }
       return {
         statements: cfResult.ok
@@ -272,7 +342,7 @@ describe('正常路径：变更 + 审计同事务写入', () => {
       order.push('invalidate')
       throw new Error('kv down')
     })
-    const applySpied = async (ctx: { db: D1Database }, r: MutationRequest) => {
+    const applySpied = async (ctx: { db: D1Database }, r: MutationRequest): Promise<MutationOutcome> => {
       order.push('apply')
       return applyZone(ctx, r)
     }
@@ -327,5 +397,27 @@ describe('writeAudit 原语', () => {
     expect(redact('{"cookie":"xyz"}')).toBe('{"cookie":"[redacted]"}')
     // 非敏感内容原样保留。
     expect(redact('zone_1')).toBe('zone_1')
+  })
+
+  it('redact 的已知盲区（裸 token / __Host- Cookie / Bearer 不被抹掉）', () => {
+    // 这些是 redact **不覆盖**的形态——真正的防线是敏感值不进管线。
+    // 断言它们原样通过，防止有人误以为 redact 是完备保证。
+    expect(redact('cf-token-plaintext')).toBe('cf-token-plaintext')
+    expect(redact('__Host-cfhub=payload.sig')).toBe('__Host-cfhub=payload.sig')
+    expect(redact('Bearer abc.def.ghi')).toBe('Bearer abc.def.ghi')
+  })
+})
+
+describe('审计 result 强校验（只允许 ok / failed）', () => {
+  it('非法 result 抛错，不静默兜底', async () => {
+    const applyBad = async (ctx: { db: D1Database }, r: MutationRequest) => ({
+      statements: [ctx.db.prepare('INSERT INTO zones (account_id) VALUES (?)').bind(r.account!)],
+      // 绕过类型：运行时塞一个非法值。
+      audit: { action: 'zone.create', target: 'z1', result: 'maybe' as unknown as 'ok' },
+      html: 'ok',
+    })
+    await expect(runMutation(req(), applyBad)).rejects.toThrow(/invalid audit result/)
+    // 抛错前不写任何变更。
+    expect(await zoneCount()).toBe(0)
   })
 })

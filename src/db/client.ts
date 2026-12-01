@@ -47,10 +47,24 @@ export async function exec(
  */
 export interface MemoryDbOptions {
   /**
-   * 让**第一次** `batch` 调用抛错（默认行为）：模拟"变更+审计"那个事务失败
-   * （D1 异常 / Worker 被回收）。`DELETE` 等清理走 `exec`，不计入 batch 次数。
+   * 让**第一次** `batch` 调用整体抛错：模拟"事务根本没开始"（D1 不可达）。
+   * `DELETE` 等清理走 `exec`，不计入 batch 次数。
+   *
+   * 注意：这条路径**不经过**语句循环，故不会触发回滚分支。要测"变更已写、审计
+   * 失败 → 整体回滚"，用 `failStatementAt`。
    */
   failFirstBatch?: boolean
+  /**
+   * 让**第一次** `batch` 调用里的第 n 条语句抛错（1 起算，如 2 = 审计那条）。
+   * 前 n-1 条已经写进表，抛错后走快照恢复——用于断言"变更真的被回滚了"
+   * （`zoneCount() === 0` 不是恒真，而是回滚的结果）。不指定则不失败。
+   */
+  failStatementAt?: number
+  /**
+   * 让所有 `INSERT INTO audit` 抛错：模拟"连补记的 failed 审计都写不进"。
+   * 用于断言管线**不静默**（`auditFailed` 标记 + `console.error`）。
+   */
+  failAuditWrites?: boolean
 }
 
 interface MemoryTable {
@@ -100,6 +114,10 @@ export function createMemoryDb(options: MemoryDbOptions = {}): MemoryDb {
       }
       if (cols.length !== args.length) {
         throw new Error(`memory-db 参数个数不符: ${text}`)
+      }
+      // 审计写失败接缝：模拟"连补记的 failed 审计都写不进"。
+      if (options.failAuditWrites === true && /^audit$/i.test(name!)) {
+        throw new Error('D1 audit write failed')
       }
       const t = table(name!, cols)
       const row: Record<string, SqlValue> = {}
@@ -183,8 +201,15 @@ export function createMemoryDb(options: MemoryDbOptions = {}): MemoryDb {
       // 事务语义：先在副本上逐条应用，全部成功才提交；中途失败则一条都不留。
       const snapshot = new Map<string, MemoryTable>()
       for (const [k, v] of tables) snapshot.set(k, { columns: v.columns, rows: [...v.rows] })
+      // 只在第一次 batch 生效；未指定 failStatementAt 则默认不失败。
+      const failAt = batchCalls === 1 ? options.failStatementAt : undefined
       try {
-        for (const s of statements) await (s as unknown as { run(): Promise<unknown> }).run()
+        let i = 0
+        for (const s of statements) {
+          i += 1
+          if (failAt === i) throw new Error('D1 statement failed')
+          await (s as unknown as { run(): Promise<unknown> }).run()
+        }
       } catch (err) {
         tables.clear()
         for (const [k, v] of snapshot) tables.set(k, v)

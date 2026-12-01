@@ -92,6 +92,14 @@ export interface ModuleManifest {
  * `(ctx, taskId, cursor)` 与预算，模块只声明 `SyncTaskDef`，不持有运行时资源。
  */
 export interface ModuleDeps {
-  /** D1 绑定。模块只经 `MutationService` 写，不直接写 D1（spec §9）。 */
+  /**
+   * D1 绑定。
+   *
+   * **约定（A3 的边界，Task 12/13 评审须逐条核对）**：模块**只能经
+   * `runMutation`（`src/services/mutation.ts`）写 D1**，不得自行
+   * `db.prepare(...).run()` / `db.batch(...)`。这里给出的是裸 `D1Database`，
+   * 类型上拦不住绕过——A3 的"结构上无法绕过"目前是**约定 + 评审**，
+   * 不是编译期保证。新增模块时若发现直接写 D1 的代码，即视为违反 A3。
+   */
   db: D1Database
 }
