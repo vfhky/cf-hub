@@ -1,27 +1,10 @@
-<!-- markdownlint-disable-file MD033 MD045 -->
 # cf-hub - 跨账号 Cloudflare 管理控制台
 
-<p align="center">
-  <a href="https://github.com/vfhky/cf-hub/actions/workflows/deploy.yml" target="_blank">
-    <img alt="CI" src="https://img.shields.io/github/actions/workflow/status/vfhky/cf-hub/deploy.yml?label=CI">
-  </a>
-  <a href="https://github.com/vfhky/cf-hub/blob/main/LICENSE" target="_blank">
-    <img alt="MIT License" src="https://img.shields.io/github/license/vfhky/cf-hub">
-  </a>
-  <a href="https://github.com/vfhky/cf-hub/graphs/contributors" target="_blank">
-    <img alt="GitHub contributors" src="https://img.shields.io/github/contributors/vfhky/cf-hub">
-  </a>
-  <a href="" target="_blank">
-    <img alt="GitHub top language" src="https://img.shields.io/github/languages/top/vfhky/cf-hub">
-  </a>
-  <a href="" target="_blank">
-    <img src="https://img.shields.io/github/last-commit/vfhky/cf-hub">
-  </a>
-</p>
-
-<p align="center">
-  <a href="README.md">中文文档</a>
-</p>
+[![CI](https://img.shields.io/github/actions/workflow/status/vfhky/cf-hub/deploy.yml?label=CI)](https://github.com/vfhky/cf-hub/actions/workflows/deploy.yml)
+[![MIT License](https://img.shields.io/github/license/vfhky/cf-hub)](LICENSE)
+[![contributors](https://img.shields.io/github/contributors/vfhky/cf-hub)](https://github.com/vfhky/cf-hub/graphs/contributors)
+[![top language](https://img.shields.io/github/languages/top/vfhky/cf-hub)](https://github.com/vfhky/cf-hub)
+[![last commit](https://img.shields.io/github/last-commit/vfhky/cf-hub)](https://github.com/vfhky/cf-hub/commits/main)
 
 **一个人运维多个 Cloudflare 账号，把 Zone 与 Workers 自定义域的增删改查收进一张统一视图。**
 
@@ -31,52 +14,18 @@
 - **写操作收口** - 二次确认 → CF 调用 → 变更 + 审计同一事务，模块碰不到 D1
 - **仓库无密钥** - clone 后设 4 个 secret 即可运行，fail-closed，缺一个就拒绝服务
 
-## 部署 - 快速开始
-
-<a href="https://deploy.workers.cloudflare.com/?url=https%3A%2F%2Fgithub.com%2Fvfhky%2Fcf-hub">
-  <img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare Workers" height="32">
-</a>
-
-一键部署会拉起 Worker 并引导绑定 D1 / KV。部署完成后仍需设置 4 个 secret 并跑一次迁移：
-
-```bash
-git clone https://github.com/vfhky/cf-hub && cd cf-hub
-npm ci
-cp .env.example .dev.vars      # 填成自己的随机值
-npx wrangler d1 create cf-hub  # 把返回的 id 填进 wrangler.toml
-npx wrangler kv namespace create RATE_LIMIT   # 同上
-npx wrangler d1 migrations apply cf-hub --remote
-npx wrangler secret bulk .dev.vars && rm .dev.vars
-npx wrangler deploy
-```
-
-也可以用 GitHub Actions 部署（测试 → 类型检查 → 迁移 → 部署，红灯拦住发布），见下文「部署方式」。
-
-<details open>
-<summary>目录（点击收缩/展开）</summary>
+## 目录
 
 - [核心功能](#核心功能)
-  - [Zone](#zone)
-  - [Workers 自定义域](#workers-自定义域)
-  - [写管线与审计](#写管线与审计)
-  - [后台同步](#后台同步)
-  - [登录与会话](#登录与会话)
 - [技术架构](#技术架构)
-  - [系统架构](#系统架构)
-  - [技术栈](#技术栈)
-  - [主要组件](#主要组件)
+- [快速开始](#快速开始)
 - [部署方式](#部署方式)
 - [配置](#配置)
 - [安全](#安全)
 - [开发](#开发)
 - [许可](#许可)
 
-</details>
-
 ## 核心功能
-
-<details open>
-<summary>核心功能详情（点击收缩/展开）</summary>
 
 ### Zone
 
@@ -112,12 +61,7 @@ npx wrangler deploy
 - [x] 会话存 D1，可精确吊销 + 滑动续期
 - [x] 登出即吊销
 
-</details>
-
 ## 技术架构
-
-<details>
-<summary>技术架构详情（点击收缩/展开）</summary>
 
 ### 系统架构
 
@@ -143,7 +87,22 @@ npx wrangler deploy
 - **CF 集成**: `src/integrations/cf`，解密 → 请求 → 即弃
 - **同步**: `src/sync/`，预算、全局锁、游标续跑
 
-</details>
+## 快速开始
+
+[![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https%3A%2F%2Fgithub.com%2Fvfhky%2Fcf-hub)
+
+一键部署会拉起 Worker 并引导绑定 D1 / KV。部署完成后仍需设置 4 个 secret 并跑一次迁移：
+
+```bash
+git clone https://github.com/vfhky/cf-hub && cd cf-hub
+npm ci
+cp .env.example .dev.vars      # 填成自己的随机值
+npx wrangler d1 create cf-hub  # 把返回的 id 填进 wrangler.toml
+npx wrangler kv namespace create RATE_LIMIT   # 同上
+npx wrangler d1 migrations apply cf-hub --remote
+npx wrangler secret bulk .dev.vars && rm .dev.vars
+npx wrangler deploy
+```
 
 ## 部署方式
 
@@ -175,7 +134,7 @@ Build command 留空；Deploy command 用 `npx wrangler deploy`，或
 缺 secret 返回 503「配置错误」，不挂路由、不打 CF、不读 D1。
 
 | Secret | 用途 | 泄露后果 |
-|---|---|---|
+| --- | --- | --- |
 | `SESSION_SECRET` | 会话 Cookie 签名 | 可伪造会话 |
 | `TOKEN_ENC_KEY` | 账号 Token 加密（AES-256-GCM，32 字节） | 可解密全部账号 Token |
 | `ADMIN_USERNAME` | 登录用户名 | — |
