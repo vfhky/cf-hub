@@ -22,5 +22,5 @@ binding = "RATE_LIMIT"
 # 占位 ID：部署者用自己的 `wrangler kv namespace create RATE_LIMIT` 返回值替换。
 id = "00000000000000000000000000000000"
 
-# 4 个 secret 一律不进仓库（spec §7.1）：本地放 .dev.vars（已 gitignore），
-# 线上用 `wrangler secret put <NAME>`。示例见 .env.example。
+# 唯一的 secret（TOKEN_PASSPHRASE）不进仓库（spec §7.1）：本地放 .dev.vars（已 gitignore），
+# 线上用 `wrangler secret put TOKEN_PASSPHRASE`。示例见 .env.example。

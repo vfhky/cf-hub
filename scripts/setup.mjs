@@ -93,7 +93,8 @@ function parseJsonOrExit(raw, step) {
  * create 的失败**不当场退出**：它既可能是"已存在"，也可能是真错误（未登录/配额）。
  * 交给随后的 `d1 list` 裁决——list 成功且找得到 = 已存在（复用）；list 本身失败 =
  * 真错误（如未登录），在 wranglerOrExit 里清晰报错退出；list 成功但没有 = create
- * 真失败，抛出 create 的原始 stderr 定位。
+ * 真失败（若只是"已存在"list 必找得到），此时**以 create 的原始报错为主因**——
+ * 否则配额耗尽（wrangler 7406）、token 缺 D1:Edit 等真因会被"未找到"掩盖。
  */
 function ensureD1() {
   log(`建 D1 数据库 ${D1_NAME}（已存在则复用）`)
@@ -107,9 +108,16 @@ function ensureD1() {
   const list = parseJsonOrExit(wranglerOrExit(['d1', 'list', '--json'], 'wrangler d1 list'), 'wrangler d1 list')
   const found = list.find((d) => d.name === D1_NAME)
   if (found === undefined) {
-    process.stderr.write(
-      `\n✗ 未找到 D1 数据库 ${D1_NAME}，create 原始输出：\n${createErr?.stderr ?? createErr?.message ?? '(无)'}\n`,
-    )
+    // create 失败 + list 也找不到 = create 真失败（不是"已存在"）：把 create 的原始
+    // stderr 作为主因，而非误导性的"未找到"。create 成功却找不到（极罕见一致性延迟）
+    // 才报"未找到"。
+    if (createErr !== undefined) {
+      process.stderr.write(
+        `\n✗ 创建 D1 数据库 ${D1_NAME} 失败（d1 list 中也无它）。create 原始输出：\n${createErr.stderr ?? createErr.message}\n`,
+      )
+    } else {
+      process.stderr.write(`\n✗ d1 list 中找不到刚创建的 D1 数据库 ${D1_NAME}\n`)
+    }
     throw new StepError()
   }
   log(`D1 uuid = ${found.uuid}`)
@@ -139,9 +147,14 @@ function ensureKv() {
     (n) => n.title === KV_TITLE || n.title === `${D1_NAME}-${KV_TITLE}` || n.title?.endsWith(`-${KV_TITLE}`),
   )
   if (found === undefined) {
-    process.stderr.write(
-      `\n✗ 未找到 KV 命名空间 ${KV_TITLE}，create 原始输出：\n${createErr?.stderr ?? createErr?.message ?? '(无)'}\n`,
-    )
+    // 与 ensureD1 同理：create 失败 + list 找不到 = create 真失败，以 create 原始报错为主因。
+    if (createErr !== undefined) {
+      process.stderr.write(
+        `\n✗ 创建 KV 命名空间 ${KV_TITLE} 失败（list 中也无它）。create 原始输出：\n${createErr.stderr ?? createErr.message}\n`,
+      )
+    } else {
+      process.stderr.write(`\n✗ kv namespace list 中找不到刚创建的 ${KV_TITLE}\n`)
+    }
     throw new StepError()
   }
   log(`KV id = ${found.id}`)
@@ -152,8 +165,8 @@ function ensureKv() {
  * 把两个 id 写回 wrangler.toml。
  *
  * 只替换**仍是全零占位**的那一行；若已是真实 id（非全零）则跳过——既幂等，又绝不
- * 覆盖人已填好的真实值。用 `[ \t]*`（非 `\s*`）做行内空白，避免跨行误匹配；用函数式
- * 替换避免 id 里的 `$` 被当成替换模式。
+ * 覆盖人已填好的真实值。`=` 两侧的行内空白用 `[ \t]*`（非 `\s*`）精确匹配；KV 的 id
+ * 额外锚定 `[[kv_namespaces]]` 块（见下）；一律用函数式替换避免 id 里的 `$` 被当成替换模式。
  */
 function patchWranglerToml(dbId, kvId) {
   log('把 id 写回 wrangler.toml')
@@ -172,8 +185,10 @@ function patchWranglerToml(dbId, kvId) {
     log(`  database_id 已是真实值（${d1Match[2]}），跳过`)
   }
 
-  // 行首 `id = "..."`（32 位十六进制）是 KV 那行；`database_id` 里的 id 因不在行首、前导是字母，不会命中。
-  const kvRe = /^([ \t]*id[ \t]*=[ \t]*")([0-9a-fA-F]{32})(")/m
+  // KV 的 id 必须锚定在 `[[kv_namespaces]]` 块内：裸的行首 `id = "<32hex>"` 可能先撞上
+  // 别的块（如 [vars] 里恰好有个 32 位十六进制 id），误判"已是真实值，跳过"而 KV 绑定仍是全零。
+  // 用 `[[kv_namespaces]]` 起头 + 惰性跨行到块内首个行首 id，锁定正确的那一行。
+  const kvRe = /(\[\[kv_namespaces\]\][\s\S]*?^[ \t]*id[ \t]*=[ \t]*")([0-9a-fA-F]{32})(")/m
   const kvMatch = toml.match(kvRe)
   if (kvMatch === null) {
     process.stderr.write('\n✗ wrangler.toml 里找不到 KV 的 id 行\n')
