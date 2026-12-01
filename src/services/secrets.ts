@@ -10,13 +10,15 @@
  *
  * 缓存陷阱（Task 2 控制器裁定）：`deriveKey` 的模块缓存以**盐**为键、只有单条、
  * 不含口令。校验值又是**按部署盐**派生的密钥所生成，故复核必须落在部署盐上。错误
- * 口令若直接 `deriveKey(wrong, 部署盐)` 会命中同盐缓存里的正确密钥、骗过校验。对策：
- * 每次先用一次性盐把部署盐缓存挤掉，再按部署盐**真正**派生一次复核（一次性盐绝不
- * 落库，否则会换掉部署盐、废掉已存密文）。
+ * 口令若直接 `deriveKey(wrong, 部署盐)` 会命中同盐缓存里的正确密钥、骗过校验。
  *
- * 本模块另存一条 `{盐, 密钥}` 缓存，仅用于"两次调用返回同一对象"——复核用的诚实派生
- * 每次都是新对象，靠它维持对象同一性。它不存口令，且每次都重新诚实复核，故不会放行
- * 错误口令。
+ * 本模块自存一条 `{口令 hash, 盐, 密钥}` 缓存（口令只以 **SHA-256 hash** 形式作键，
+ * 单向、不落盘、不进日志，非明文）。命中（同 hash + 同盐）即**零 PBKDF2**，只跑一次
+ * `verifyKeyCheck`（单次 AES-GCM 解密，廉价）——既维持"两次调用同一对象"，又保住
+ * "校验值被换即拒绝"的 fail-closed。用 hash 而非仅盐做键，才能区分"同口令重复"（命中）
+ * 与"换口令"（未命中）：仅用盐会把错误口令也当命中、放行（即旧实现的 2×PBKDF2 之根因）。
+ * 未命中时才真正派生：先用一次性盐挤掉 `deriveKey` 的部署盐缓存，再按部署盐派生复核
+ * （一次性盐绝不落库，否则会换掉部署盐、废掉已存密文）。
  */
 
 import { getMeta, setMeta, META_KEYS } from './meta'
@@ -28,8 +30,8 @@ import {
 } from '../crypto/token'
 import { ConfigError } from '../config'
 
-/** 已复核通过的密钥缓存（按盐）。只为对象同一性，不承担口令校验。 */
-let keyCache: { salt: string; key: CryptoKey } | null = null
+/** 已复核通过的密钥缓存（按口令 hash + 盐）。命中即零 PBKDF2，只跑一次 verifyKeyCheck。 */
+let keyCache: { hash: string; salt: string; key: CryptoKey } | null = null
 
 function toBase64(bytes: Uint8Array): string {
   let binary = ''
@@ -37,11 +39,17 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(binary)
 }
 
+/** 口令的单向 hash（SHA-256），仅用于区分"同口令重复"与"换口令"，不落盘、不进日志。 */
+async function passphraseHash(passphrase: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(passphrase))
+  return toBase64(new Uint8Array(digest))
+}
+
 /**
- * 取账号 Token 的 AES 密钥：读盐（缺则生成并落库）→ 读校验值（缺则派生并落库；
- * 存在则按本次口令诚实复核，不匹配抛 `ConfigError`）→ 返回。
+ * 取账号 Token 的 AES 密钥：读盐（缺则生成并落库）→ 读校验值 → 命中缓存则零派生只
+ * 校验，未命中则挤缓存后真正派生并落库/复核（不匹配抛 `ConfigError`）。
  *
- * 复核为何要先挤缓存再派生、而非直接信 `deriveKey` 返回值：见文件头"缓存陷阱"。
+ * 为何用 hash+盐做缓存键、未命中才派生：见文件头"缓存陷阱"。
  */
 export async function getEncKey(db: D1Database, passphrase: string): Promise<CryptoKey> {
   let salt = await getMeta(db, META_KEYS.encKeySalt)
@@ -51,26 +59,31 @@ export async function getEncKey(db: D1Database, passphrase: string): Promise<Cry
   }
 
   const check = await getMeta(db, META_KEYS.encKeyCheck)
-  if (check === null) {
-    // 首次：按部署盐派生、落库校验值、记入缓存。
-    const key = await deriveKey(passphrase, salt)
-    await setMeta(db, META_KEYS.encKeyCheck, await makeKeyCheck(key))
-    keyCache = { salt, key }
-    return key
+  const hash = await passphraseHash(passphrase)
+
+  // 命中缓存（同口令 hash + 同盐）：零 PBKDF2，只跑一次 verifyKeyCheck（单次 AES-GCM
+  // 解密）。用 hash 而非仅盐做键，才能把"同口令重复"（命中）与"换口令"（未命中→真正
+  // 派生→校验失败→拒绝）区分开——仅用盐会把错误口令也当命中、放行。
+  if (keyCache !== null && keyCache.hash === hash && keyCache.salt === salt) {
+    if (check !== null && !(await verifyKeyCheck(keyCache.key, check))) {
+      throw new ConfigError('加密口令不正确')
+    }
+    return keyCache.key
   }
 
-  // 校验值已存在：先用一次性盐挤掉部署盐缓存，再按部署盐真正派生一次做诚实复核。
+  // 未命中（首次/换口令/换盐）：先用一次性盐挤掉 deriveKey 的部署盐缓存，再按部署盐
+  // 真正派生一次，避免错误口令命中同盐缓存里的正确密钥、蒙混过关。
   await deriveKey(passphrase, generateEncKeySalt())
-  const verified = await deriveKey(passphrase, salt)
-  if (!(await verifyKeyCheck(verified, check))) {
+  const key = await deriveKey(passphrase, salt)
+  if (check === null) {
+    await setMeta(db, META_KEYS.encKeyCheck, await makeKeyCheck(key))
+  } else if (!(await verifyKeyCheck(key, check))) {
     // 消息固定串，不含口令/盐/校验值（防 A1 泄露）。
     throw new ConfigError('加密口令不正确')
   }
 
-  // 命中本模块缓存则返回同一对象（满足"两次调用同一密钥"）；否则记入后返回。
-  if (keyCache !== null && keyCache.salt === salt) return keyCache.key
-  keyCache = { salt, key: verified }
-  return verified
+  keyCache = { hash, salt, key }
+  return key
 }
 
 /**
