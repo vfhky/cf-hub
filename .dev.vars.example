@@ -1,0 +1,15 @@
+/**
+ * 本地开发用 secret 示例（spec §7.1）。**只有占位值，无真实密钥。**
+ *
+ * 用法：复制为 `.dev.vars`（已被 .gitignore 忽略）并替换成自己的随机值。
+ * 线上不要用这个文件：`wrangler secret put SESSION_SECRET` 等逐个设置。
+ *
+ * 生成随机值：openssl rand -base64 32
+ */
+
+SESSION_SECRET=replace-me-with-32-bytes-random
+TOKEN_ENC_KEY=replace-me-with-32-bytes-random-base64
+ADMIN_USERNAME=replace-me
+ADMIN_PASSWORD_HASH=replace-me-with-pbkdf2-hash
+
+# 非密钥配置在 wrangler.toml 的 [vars] 里，不在这里。

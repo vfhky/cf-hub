@@ -1,0 +1,8 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    // `cloudflare:test` / `cloudflare:workers` 模块类型由 vitest 插件提供
+    "types": ["@cloudflare/vitest-plugin/types"]
+  },
+  "include": ["**/*.ts", "../src/**/*.ts", "../src/worker-env.d.ts"]
+}

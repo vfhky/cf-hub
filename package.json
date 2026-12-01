@@ -1,0 +1,25 @@
+{
+  "name": "cf-hub",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "跨账号 Cloudflare 管理控制台（单 Worker，自部署）",
+  "license": "UNLICENSED",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p test/tsconfig.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "cf-typegen": "wrangler types src/worker-env.d.ts"
+  },
+  "dependencies": {
+    "hono": "4.13.23"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.10.1",
+    "typescript": "5.9.3",
+    "vitest": "4.1.12",
+    "wrangler": "4.169.1"
+  }
+}

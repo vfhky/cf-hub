@@ -1,8 +1,10 @@
 node_modules/
 .wrangler/
 dist/
+worker-env.d.ts
 .env
 .env.*
 !.env.example
+.dev.vars
 *.log
 .DS_Store

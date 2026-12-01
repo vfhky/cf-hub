@@ -1,0 +1,26 @@
+name = "cf-hub"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+
+# 非密钥配置：subrequest 预算是显式受控资源（spec §10），
+# 免费档默认 50；付费部署改这一个值即可，代码不分叉。
+[vars]
+SUBREQUEST_BUDGET = "50"
+
+# Cron：定时保鲜缓存（spec §10.1）。具体表达式实现者定。
+[triggers]
+crons = ["17 * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "cf-hub"
+# 占位 ID：部署者用自己的 `wrangler d1 create cf-hub` 返回值替换。
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[[kv_namespaces]]
+binding = "RATE_LIMIT"
+# 占位 ID：部署者用自己的 `wrangler kv namespace create RATE_LIMIT` 返回值替换。
+id = "00000000000000000000000000000000"
+
+# 4 个 secret 一律不进仓库（spec §7.1）：本地放 .dev.vars（已 gitignore），
+# 线上用 `wrangler secret put <NAME>`。示例见 .dev.vars.example。
