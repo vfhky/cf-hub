@@ -23,6 +23,7 @@ import { generateSalt, hashPassword } from '../src/crypto/password'
 import { importKey, encryptToken } from '../src/crypto/token'
 import { setZoneSyncRuntime } from '../src/modules/zone/sync'
 import { setWorkerDomainSyncRuntime } from '../src/modules/workers-domain/sync'
+import { CF_API_BASE } from '../src/integrations/cf/client'
 import type { TestMigration } from './global-setup'
 
 const migrations = inject('migrations')
@@ -40,7 +41,10 @@ const SECRETS: Record<string, string> = {
 /** Token 明文替身（非真实凭据）；断言它绝不出现在任何响应体里。 */
 const PLAINTEXT = 'cf-token-plaintext-canary-0123456789'
 
-/** 账号行 id（D1 主键、解密 AAD）与 cf_account_id（CF 路径段）——刻意不同。 */
+/**
+ * 账号行 id（D1 主键、解密 AAD、外键 `zones.account_id`）与 cf_account_id（CF 路径段）
+ * ——**刻意取不同值**：两者相同的话"路径用错 id"这类缺陷在测试里恒真、抓不到。
+ */
 const ROW_ID = 'acct-row-smoke'
 const CF_ACCOUNT_ID = 'cf-acct-smoke'
 
@@ -293,6 +297,136 @@ describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可
     const all = await runRows()
     expect(all.map((r) => r.task).sort()).toEqual(['syncWorkerDomains', 'syncZones'])
     expect(all.every((r) => r.status === 'ok')).toBe(true)
+  }, 20_000)
+
+  it('同步把 CF 返回的数据落进 D1，且 CF 路径用 cf_account_id（不是行 id）', async () => {
+    // 同步的**数据面**：CF 返回什么，D1 就存什么，页面就读到什么。
+    // 同时盯住 Task 15 的缺陷：路径里的账号段必须是 cf_account_id。
+    nextCfResponse = () =>
+      jsonResponse({
+        success: true,
+        result: [
+          {
+            id: 'zone_smoke',
+            name: 'smoke.example.com',
+            status: 'active',
+            name_servers: ['ns1.smoke.net', 'ns2.smoke.net'],
+          },
+        ],
+      })
+    await loginAndGetCookie()
+
+    const zoneRun = await runOneSync(syncAction(await (await get('/zones')).text()), 'syncZones')
+    expect(zoneRun.status).toBe('ok')
+
+    // 路径用的是 cf_account_id；行 id 一次都没出现在 CF 路径里。
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const url = new URL(String(fetchMock.mock.calls[0]![0]))
+    expect(url.pathname).toBe(`${new URL(CF_API_BASE).pathname}/zones`)
+    expect(String(fetchMock.mock.calls[0]![0])).not.toContain(ROW_ID)
+
+    // 数据落库：zones.account_id 是行 id（外键），名称/NS 来自 CF。
+    const zones = await query<{ account_id: string; zone_id: string; name: string; assigned_ns: string | null }>(
+      env.DB,
+      'SELECT account_id, zone_id, name, assigned_ns FROM zones',
+    )
+    expect(zones).toHaveLength(1)
+    expect(zones[0]!.account_id).toBe(ROW_ID)
+    expect(zones[0]!.name).toBe('smoke.example.com')
+    expect(zones[0]!.assigned_ns).toBe('ns1.smoke.net,ns2.smoke.net')
+
+    // 页面读 D1 就能看到它（页面永不实时打 CF）。
+    const page = await (await get('/zones')).text()
+    expect(page).toContain('smoke.example.com')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  }, 20_000)
+
+  it('建 Zone 写库按行 id（外键），不拿 cf_account_id 当 account_id', async () => {
+    nextCfResponse = () =>
+      jsonResponse({ success: true, result: { id: 'zone_new', name: 'new.example.com', status: 'pending', name_servers: [] } })
+    await loginAndGetCookie()
+
+    const page = await get('/zones')
+    const html = await page.text()
+    const formHtml = /<form method="post" action="\/zones">([\s\S]*?)<\/form>/.exec(html)?.[1] ?? ''
+    const token = /name="confirm_token" value="([^"]+)"/.exec(formHtml)?.[1] ?? ''
+    const confirmCookie = /cfhub-confirm=([^;]+)/.exec(page.headers.get('set-cookie') ?? '')?.[1] ?? ''
+    expect(token).not.toBe('')
+    expect(confirmCookie).not.toBe('')
+
+    const res = await SELF.fetch('https://cf-hub.test/zones', {
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        origin: 'https://cf-hub.test',
+        cookie: `${sessionCookie}; cfhub-confirm=${confirmCookie}`,
+      },
+      body: new URLSearchParams({
+        name: 'new.example.com',
+        account: ROW_ID,
+        confirm_token: token,
+      }).toString(),
+    })
+    expect(await res.text()).toContain('已创建')
+
+    // zones.account_id 必须是行 id（外键指向 accounts.id）；写错成 cf_account_id
+    // 会撞外键约束（真 D1 会报 SQLITE_CONSTRAINT），这条断言直接盯住它。
+    const zones = await query<{ account_id: string; zone_id: string }>(
+      env.DB,
+      'SELECT account_id, zone_id FROM zones',
+    )
+    expect(zones).toHaveLength(1)
+    expect(zones[0]!.account_id).toBe(ROW_ID)
+    expect(zones[0]!.zone_id).toBe('zone_new')
+    // 建 Zone 的 CF 路径是 `/zones`，不含账号段，也不含行 id。
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(`${CF_API_BASE}/zones`)
+  })
+
+  it('自定义域同步：CF 路径用 cf_account_id，数据落库按行 id（Task 15 缺陷回归）', async () => {
+    // Workers 自定义域的 CF 路径里有账号段 `/accounts/<id>/workers/domains`——
+    // 这是 Task 15 缺陷唯一能直接看见的地方（Zone 的路径里没有账号段）。
+    nextCfResponse = () =>
+      jsonResponse({
+        success: true,
+        result: [
+          {
+            id: 'wd_smoke',
+            name: 'wd.smoke.example.com',
+            zone_name: 'smoke.example.com',
+            status: 'active',
+            worker_name: 'smoke-worker',
+          },
+        ],
+      })
+    await loginAndGetCookie()
+
+    const domainRun = await runOneSync(
+      lastSyncAction(await (await get('/worker-domains')).text()),
+      'syncWorkerDomains',
+    )
+    expect(domainRun.status).toBe('ok')
+
+    // 路径里是 cf_account_id，不是 D1 行 id。
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const url = new URL(String(fetchMock.mock.calls[0]![0]))
+    expect(url.pathname).toBe(
+      `${new URL(CF_API_BASE).pathname}/accounts/${CF_ACCOUNT_ID}/workers/domains`,
+    )
+    expect(String(fetchMock.mock.calls[0]![0])).not.toContain(ROW_ID)
+
+    // 数据落库：worker_domains.account_id 是行 id（外键指向 accounts.id）。
+    const rows = await query<{ account_id: string; domain: string; worker_name: string }>(
+      env.DB,
+      'SELECT account_id, domain, worker_name FROM worker_domains',
+    )
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.account_id).toBe(ROW_ID)
+    expect(rows[0]!.domain).toBe('wd.smoke.example.com')
+    expect(rows[0]!.worker_name).toBe('smoke-worker')
+
+    // 页面读 D1 就能看到它。
+    expect(await (await get('/worker-domains')).text()).toContain('wd.smoke.example.com')
   }, 20_000)
 
   it('后台同步失败 → sync_runs 落 failed（状态可见，不是静默）', async () => {
