@@ -3,18 +3,19 @@
  *
  * GET  /setup：未完成则渲染表单；已完成 302 /login（向导只走一次，完成后不再展示空表单）。
  * POST /setup：已完成直接 302 /login（幂等，重复提交不覆盖已建凭据）；否则取 form 三字段，
- *   任一为空或两次密码不一致 → 200 重渲染带错误（不写库）；通过则派生口令 hash、生成会话
- *   密钥，三行 meta 一次 `db.batch` 写入（D1 的 batch 即事务，任一失败整体回滚），302 /login。
+ *   任一为空或两次密码不一致 → 200 重渲染带错误（不写库）；通过则派生口令 hash，交
+ *   `services/meta` 的 `writeSetupCredentials` 落库（三行 meta 同事务），302 /login。
  *
  * 不变量：
  * - 明文密码只在 `hashPassword` 调用期间被使用，不落盘、不进日志、不回显、不进错误链。
- * - key 一律用 `META_KEYS` 常量，不写字面量：写错 key = 向导白走且 `isSetupComplete` 永假。
+ * - **本路由不直接写 D1**（CLAUDE.md"模块不直接写 D1"）：落库经服务层 `writeSetupCredentials`，
+ *   路由不拼 meta 行、不开 batch、不生成会话密钥。
  * - CSRF（Origin 校验）由 `index.ts` 统一挂载，本路由不重复校验。
- * - 本路由不读 env、不打 CF：只写 D1 的 meta（非密钥的运行时配置）。
+ * - 本路由不读 env、不打 CF。
  */
 
 import { Hono } from 'hono'
-import { META_KEYS, isSetupComplete } from '../services/meta'
+import { isSetupComplete, writeSetupCredentials } from '../services/meta'
 import { generateSalt, hashPassword } from '../crypto/password'
 import { setupPage } from '../views/setup'
 import type { Env, Variables } from '../index'
@@ -22,30 +23,15 @@ import type { Env, Variables } from '../index'
 /** 校验失败提示。固定串，不含任何用户输入（空字段与两次不一致共用一条，不泄露哪一项错）。 */
 const SETUP_ERROR_BODY = '请填写用户名和密码，且两次密码需一致'
 
-/** 会话密钥字节数：32 字节 = 256 bit。 */
-const SESSION_SECRET_BYTES = 32
-
-/** meta 写入语句（存在即覆盖）：三行同一形状，与 `setMeta` 的 UPSERT 一致。 */
-const UPSERT_SQL =
-  'INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
-
-/** 生成会话密钥（随机 32 字节 base64）。 */
-function generateSessionSecret(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(SESSION_SECRET_BYTES))
-  let binary = ''
-  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i])
-  return btoa(binary)
-}
-
 export interface SetupRouteOptions {
-  /** D1 绑定。 */
+  /** D1 绑定（仅转交服务层，本路由不直接读写）。 */
   db: D1Database
 }
 
 /**
  * 构造首次运行引导路由。
  *
- * 依赖经参数注入（不读 env）：本路由只写 meta，fail-closed 由 `index.ts` 的 `loadConfig` 保证。
+ * 依赖经参数注入（不读 env）：本路由不直接写 D1，fail-closed 由 `index.ts` 的 `loadConfig` 保证。
  */
 export function setupRoute(options: SetupRouteOptions): Hono<{ Bindings: Env; Variables: Variables }> {
   const { db } = options
@@ -77,15 +63,8 @@ export function setupRoute(options: SetupRouteOptions): Hono<{ Bindings: Env; Va
 
     // 明文密码只在这次 hashPassword 调用期间被使用；盐每部署随机，hash 串自包含。
     const passwordHash = await hashPassword(pass, generateSalt())
-    const sessionSecret = generateSessionSecret()
-
-    // 三行 meta 一次 batch 写入：D1 batch 即事务，任一失败整体回滚——避免"写了用户名没写
-    // hash"的半完成态（那会让 isSetupComplete 误判未完成，向导重走却覆盖不了已写用户名）。
-    await db.batch([
-      db.prepare(UPSERT_SQL).bind(META_KEYS.adminUsername, user),
-      db.prepare(UPSERT_SQL).bind(META_KEYS.adminPasswordHash, passwordHash),
-      db.prepare(UPSERT_SQL).bind(META_KEYS.sessionSecret, sessionSecret),
-    ])
+    // 凭据与会话密钥的落库收口在服务层（路由不直接写 D1）：三行 meta 同事务写入。
+    await writeSetupCredentials(db, { username: user, passwordHash })
 
     return c.redirect('/login')
   })

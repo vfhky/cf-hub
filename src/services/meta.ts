@@ -62,3 +62,57 @@ export async function isSetupComplete(db: D1Database): Promise<boolean> {
   )
   return rows.length === 2
 }
+
+/** 会话密钥字节数：32 字节 = 256 bit。 */
+const SESSION_SECRET_BYTES = 32
+
+/**
+ * meta 写入语句（存在即覆盖）。
+ *
+ * 与 `setMeta` 内联的那条同形；刻意另立常量而非抽公共：本任务不改 `setMeta`，
+ * 两处 SQL 字面量重复是"保持既有写原语不动"的取舍，不是疏漏。
+ */
+const UPSERT_SQL =
+  'INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+
+/** 生成会话密钥（随机 32 字节 base64）。 */
+function generateSessionSecret(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(SESSION_SECRET_BYTES))
+  let binary = ''
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i])
+  return btoa(binary)
+}
+
+/** 首次运行要落库的管理员凭据（会话密钥由本层生成，调用方不传）。 */
+export interface SetupCredentials {
+  /** 管理员用户名。 */
+  username: string
+  /** 已派生的口令 hash 串（`hashPassword` 的产物，自包含盐与迭代数）。 */
+  passwordHash: string
+}
+
+/**
+ * 一次性写入首次运行的管理员凭据与会话密钥（spec §7.2；plan Task 4）。
+ *
+ * 三行 meta（adminUsername / adminPasswordHash / sessionSecret）在**同一 D1 事务**内写入：
+ * D1 的 batch 即事务，任一失败整体回滚——避免"写了用户名没写 hash"的半完成态（那会让
+ * `isSetupComplete` 误判未完成，向导重走却覆盖不了已写用户名）。
+ *
+ * 落库收口在服务层（CLAUDE.md"模块不直接写 D1"）：路由只负责取 form、派生 hash、调本函数，
+ * 不再自己拼 meta 行或开 batch。会话密钥在此生成（随机 32 字节 base64），故调用方不必也不应
+ * 自造 `sessionSecret`——把密钥生成与写入绑在一处，杜绝"写了两行忘了第三行"。
+ *
+ * 不变量：
+ * - 只写非密钥的运行时配置；账号 Token 的加密密钥来自 secret，绝不落库（fail-closed）。
+ * - key 一律用 `META_KEYS` 常量，不写字面量。
+ */
+export async function writeSetupCredentials(
+  db: D1Database,
+  credentials: SetupCredentials,
+): Promise<void> {
+  await db.batch([
+    db.prepare(UPSERT_SQL).bind(META_KEYS.adminUsername, credentials.username),
+    db.prepare(UPSERT_SQL).bind(META_KEYS.adminPasswordHash, credentials.passwordHash),
+    db.prepare(UPSERT_SQL).bind(META_KEYS.sessionSecret, generateSessionSecret()),
+  ])
+}
