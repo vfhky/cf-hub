@@ -66,6 +66,20 @@ export interface RunSyncOptions {
   cursor?: number
   /** 当前时间（ISO-8601）；缺省 `new Date().toISOString()`。 */
   now?: () => string
+  /**
+   * **调用方已经持有全局锁**（`acquireLock` 已返回 `true`）。
+   *
+   * 手动同步路径需要"抢锁"与"跑任务"分离：路由里同步调一次 `acquireLock`（单条
+   * D1 语句、无 CF 调用、不花 subrequest 预算）即可判定 busy，然后把**已持有的锁**
+   * 交给 `ctx.waitUntil(runSync(...))` 立即返回"已排队"。若 runner 再抢一次，锁是
+   * 全局单行主键，第二次必然撞主键 → 返回 `busy` → 任务永远跑不起来。
+   *
+   * 置 `true` 时 runner **跳过 `acquireLock`**，但 `finally` 里的 `releaseLock`
+   * 照常执行——锁的释放责任仍在本函数，所有终态（ok/partial/failed）都释放。
+   *
+   * 缺省 `false`（Cron 路径）：runner 自己抢锁，行为与既有语义完全一致。
+   */
+  lockOwned?: boolean
 }
 
 /**
@@ -83,8 +97,13 @@ export async function runSync(
   const startCursor = options.cursor ?? 0
 
   // 1) 互斥：已有 running → 不排第二个（不写审计行、不动别人的锁）。
-  const acquired = await acquireLock(db, options.taskId)
-  if (!acquired) return { status: 'busy', processed: 0 }
+  //    `lockOwned`（手动同步路径）时调用方已同步抢过锁，这里跳过——否则第二次
+  //    acquireLock 必然撞全局锁行的主键，把已经到手的工作伪装成 `busy`。
+  //    释放责任不变：`finally` 里的 releaseLock 对所有终态照常执行。
+  if (options.lockOwned !== true) {
+    const acquired = await acquireLock(db, options.taskId)
+    if (!acquired) return { status: 'busy', processed: 0 }
+  }
 
   let processed = 0
   let cursor = startCursor

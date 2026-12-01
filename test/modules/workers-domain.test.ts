@@ -120,6 +120,30 @@ async function auditRows(): Promise<AuditRow[]> {
   )
 }
 
+/** 全局锁行（`lock:global`）列表：非空 = 锁被持有。 */
+async function lockRows(): Promise<{ id: string }[]> {
+  return query<{ id: string }>(env.DB, "SELECT id FROM sync_runs WHERE id = 'lock:global'")
+}
+
+/**
+ * 轮询等待条件成立。
+ *
+ * 手动同步走 `ctx.waitUntil()`，响应先返回、任务在后台跑，故断言终态必须等。
+ * 超时即抛（不是静默通过），避免"后台根本没跑"被伪装成成功。
+ */
+async function waitFor<T>(
+  cond: () => Promise<T | null | undefined | false>,
+  timeoutMs = 5000,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const value = await cond()
+    if (value) return value
+    if (Date.now() > deadline) throw new Error('waitFor 超时：后台同步未在预期时间内到达终态')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+}
+
 /** 绝不能出现在任何响应体里的敏感值（A1）。密文/nonce 在 beforeEach 里补上。 */
 const FORBIDDEN_IN_BODY: string[] = [PLAINTEXT, ...Object.values(SECRETS)]
 
@@ -595,11 +619,67 @@ describe('POST /worker-domains/sync：手动同步（spec §10.1）', () => {
     expect(res.headers.get('location')).toBe('/login')
   })
 
-  it('已登录 → 已排队', async () => {
+  it('已登录 → 已排队，后台任务跑完落 ok 审计行并释放锁', async () => {
     nextCfResponse = () => jsonResponse({ success: true, result: [] })
     const res = await post('/worker-domains/sync', new URLSearchParams())
     expect(res.status).toBe(200)
     expect(await res.text()).toContain('已排队')
+    await waitFor(async () => {
+      const rows = await query<{ status: string }>(
+        env.DB,
+        "SELECT status FROM sync_runs WHERE id != 'lock:global'",
+      )
+      return rows[0]?.status === 'ok'
+    })
+    expect(await lockRows()).toHaveLength(0)
+  })
+
+  it('立即返回：响应在同步工作完成之前就返回（spec §10.1"立即返回已排队"）', async () => {
+    // 闸门挡住 CF 出口：若路由在请求内 await 第一轮 runSync，这个 POST 会挂住。
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let cfCalls = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        cfCalls += 1
+        await gate
+        return jsonResponse({ success: true, result: [] })
+      }),
+    )
+
+    const res = await post('/worker-domains/sync', new URLSearchParams())
+    expect(res.status).toBe(200)
+    expect(await res.text()).toContain('已排队')
+
+    const runId = await waitFor(async () => {
+      const rows = await query<{ id: string }>(
+        env.DB,
+        "SELECT id FROM sync_runs WHERE id != 'lock:global'",
+      )
+      return rows[0]?.id ?? null
+    })
+    const rows = await query<{ status: string }>(
+      env.DB,
+      'SELECT status FROM sync_runs WHERE id = ?',
+      runId,
+    )
+    expect(rows[0]?.status).toBe('running')
+    expect(cfCalls).toBeLessThanOrEqual(1)
+
+    release()
+    await waitFor(async () => {
+      const r = await query<{ status: string }>(
+        env.DB,
+        'SELECT status FROM sync_runs WHERE id = ?',
+        runId,
+      )
+      return r[0]?.status === 'ok'
+    })
+    expect(cfCalls).toBe(2)
+    expect(await lockRows()).toHaveLength(0)
   })
 
   it('同步锁被占 → 返回"同步进行中"，不再排第二个任务（spec §10.1）', async () => {
@@ -621,6 +701,7 @@ describe('POST /worker-domains/sync：手动同步（spec §10.1）', () => {
     expect(body).not.toContain('已排队')
     const runs = await query<{ id: string }>(env.DB, 'SELECT id FROM sync_runs')
     expect(runs.map((r) => r.id)).toEqual(['lock:global'])
+    expect(fetchMock).toHaveBeenCalledTimes(0)
   })
 })
 

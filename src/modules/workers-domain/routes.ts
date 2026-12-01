@@ -39,6 +39,7 @@ import { cfErrorFromResponse, isCfFailure } from '../../integrations/cf/errors'
 import { runMutation, newConfirmToken, type MutationRequest, type MutationOutcome } from '../../services/mutation'
 import { Budget } from '../../services/budget'
 import { runSync } from '../../sync/runner'
+import { acquireLock } from '../../sync/lock'
 import { importKey } from '../../crypto/token'
 import { readConfirmCookie, CONFIRM_COOKIE_NAME } from '../../middleware/csrf'
 import { dashboardPage, escapeHtml, type WorkerDomainView } from '../../views/dashboard'
@@ -345,35 +346,32 @@ export function workerDomainRoutes(
   })
 
   app.post('/sync', async (c) => {
-    // 手动同步：`waitUntil` 起后台任务，立即返回"已排队"（spec §10.1）。
+    // 手动同步（spec §10.1）：**立即**返回"已排队"，同步本身走 `ctx.waitUntil()`。
     //
-    // **busy 必须回显**（spec §10.1"已有任务在跑时返回同步进行中"）：`runSync` 抢不到
-    // 全局锁时返回 `{status:'busy'}` 且**不写审计行**，故不能在 waitUntil 里把它丢掉
-    // 再无条件回"已排队"——那样用户会以为排上了，实际什么都没发生。这里先跑一轮
-    // （抢锁是第一步，busy 时立刻返回），非 busy 才把"续跑"挂到 waitUntil。
+    // 抢锁与跑任务刻意分成两步：
+    // 1. 这里同步调一次 `acquireLock`——单条 D1 语句，无 CF 调用、不花 subrequest
+    //    预算，故不会拖慢响应；抢不到（全局锁被占）即回"同步进行中"，绝不排队；
+    // 2. 抢到了就把**已持有的锁**交给 `waitUntil(runSync(..., { lockOwned: true }))`
+    //    并立即返回。`lockOwned` 让 runner 不再重复抢锁（全局锁是单行主键，第二次
+    //    必撞主键 → 会把已到手的工作伪装成 busy），释放仍由 runner 的 finally 负责。
+    //
+    // 这样同时满足三条：立即返回、busy 可见、无"先探测后干活"的 TOCTOU。
     const work = await syncWorkerDomains.work!()
     const taskId = WORKER_DOMAIN_SYNC_TASK_ID
-    const first = await runSync(db, c.executionCtx, {
-      taskId,
-      runId: crypto.randomUUID(),
-      budget: new Budget(subrequestBudget),
-      work,
-    })
-    if (first.status === 'busy') {
+    const runId = crypto.randomUUID()
+    const acquired = await acquireLock(db, taskId)
+    if (!acquired) {
       return c.html('<div class="notice">同步进行中</div>')
     }
-    // 已抢到锁并跑完一轮（预算耗尽则 partial 留游标）：续跑挂后台，页面立即回"已排队"。
-    if (first.status === 'partial') {
-      c.executionCtx.waitUntil(
-        runSync(db, c.executionCtx, {
-          taskId,
-          runId: crypto.randomUUID(),
-          budget: new Budget(subrequestBudget),
-          work,
-          cursor: first.processed,
-        }),
-      )
-    }
+    c.executionCtx.waitUntil(
+      runSync(db, c.executionCtx, {
+        taskId,
+        runId,
+        budget: new Budget(subrequestBudget),
+        work,
+        lockOwned: true,
+      }),
+    )
     return c.html('<div class="notice">已排队</div>')
   })
 

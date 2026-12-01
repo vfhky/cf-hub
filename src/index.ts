@@ -169,8 +169,9 @@ export default {
     })
 
     // CSRF（spec §7.5）：变更请求（POST/PUT/PATCH/DELETE）必须同源，缺失 Origin 也拒
-    // （fail-closed）。挂在鉴权之后：未登录的写请求先 302 到 /login（既有行为），
-    // 登录后的跨站写请求才 403。GET/HEAD/OPTIONS 不受影响。
+    // （fail-closed）。**注册在鉴权中间件之前，故 csrf 先跑**：未登录的跨站写请求
+    // 拿到 403 而不是 302 /login——这比先跳登录更好（跨站请求本就不该被引导去登录），
+    // 且 403 不泄露"该路径存在受保护资源"以外的任何信息。GET/HEAD/OPTIONS 不受影响。
     app.use(csrfProtect({ expectedOrigin: new URL(request.url).origin }))
 
     // 受保护路由：无有效会话 → 302 /login。登录路由（/login）是公开的，不在列表里，
