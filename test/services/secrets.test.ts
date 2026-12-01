@@ -13,7 +13,12 @@ import { env, applyD1Migrations } from 'cloudflare:test'
 import { getEncKey, getSessionSecret } from '../../src/services/secrets'
 import { META_KEYS, getMeta, setMeta } from '../../src/services/meta'
 import { ConfigError } from '../../src/config'
-import { deriveKey, generateEncKeySalt, makeKeyCheck } from '../../src/crypto/token'
+import {
+  deriveKey,
+  generateEncKeySalt,
+  makeKeyCheck,
+  verifyKeyCheck,
+} from '../../src/crypto/token'
 import { exec, query } from '../../src/db/client'
 import type { TestMigration } from '../global-setup'
 

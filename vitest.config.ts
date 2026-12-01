@@ -12,7 +12,7 @@ const base = {
 // 假值**（非真实密钥），只存在于测试配置里；管理员凭据、会话密钥、加密盐/校验值由
 // 测试在运行时播种进 meta（见 test/helpers/seed.ts），此处仅提供口令。
 const loginTestBindings = {
-  TOKEN_PASSPHRASE: 'test-passphrase',
+  TOKEN_PASSPHRASE: 'test-passphrase-for-cf-hub-vitest-suite',
 }
 
 // 两个 project 用不同的绑定：

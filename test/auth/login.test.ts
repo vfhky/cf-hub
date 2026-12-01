@@ -31,7 +31,7 @@ const migrations = inject('migrations')
 /** 假配置：全部是测试占位值，不是真实密钥，也不进错误链。 */
 const USERNAME = 'admin'
 const PASSWORD = 'correct horse battery staple'
-const TOKEN_PASSPHRASE = 'test-passphrase'
+const TOKEN_PASSPHRASE = 'test-passphrase-for-cf-hub-vitest-suite'
 const IP = '203.0.113.7'
 
 /** 绝不能出现在任何响应体里的敏感值。 */

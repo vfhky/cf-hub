@@ -29,9 +29,17 @@ const WRANGLER_BIN = join(ROOT, 'node_modules', 'wrangler', 'bin', 'wrangler.js'
 
 const D1_NAME = 'cf-hub'
 const KV_TITLE = 'RATE_LIMIT'
-// wrangler.toml 里的全零占位值：替换前先断言仍是它，避免覆盖已写入的真实 id。
-const D1_PLACEHOLDER = '00000000-0000-0000-0000-000000000000'
-const KV_PLACEHOLDER = '00000000000000000000000000000000'
+// wrangler.toml 里可被本脚本改写的"占位" id：全零占位，以及仓库提交的默认 id
+// （一键部署按钮 provision 后会改写它们；本脚本建好自己的资源后同样改写）。已是其它真实
+// id（非占位）则跳过——既幂等，又绝不覆盖人已填好的真实值。
+const D1_PLACEHOLDERS = new Set([
+  '00000000-0000-0000-0000-000000000000',
+  'edfdb825-4291-427b-bb92-9fd7f2bfc380',
+])
+const KV_PLACEHOLDERS = new Set([
+  '00000000000000000000000000000000',
+  'a3220fc5dbbeaeb4dafdb4f81a70db2f',
+])
 
 function log(msg) {
   process.stdout.write(`\n→ ${msg}\n`)
@@ -88,13 +96,15 @@ function parseJsonOrExit(raw, step) {
 }
 
 /**
- * 确保 D1 存在并返回 uuid。
+ * 确保 D1 存在并返回 uuid 与账号里全部 D1 uuid。
  *
  * create 的失败**不当场退出**：它既可能是"已存在"，也可能是真错误（未登录/配额）。
  * 交给随后的 `d1 list` 裁决——list 成功且找得到 = 已存在（复用）；list 本身失败 =
  * 真错误（如未登录），在 wranglerOrExit 里清晰报错退出；list 成功但没有 = create
  * 真失败（若只是"已存在"list 必找得到），此时**以 create 的原始报错为主因**——
  * 否则配额耗尽（wrangler 7406）、token 缺 D1:Edit 等真因会被"未找到"掩盖。
+ *
+ * 返回全部 uuid 是给写回逻辑判断"配置里的 id 是否还活着"用的（见 patchWranglerToml）。
  */
 function ensureD1() {
   log(`建 D1 数据库 ${D1_NAME}（已存在则复用）`)
@@ -121,14 +131,15 @@ function ensureD1() {
     throw new StepError()
   }
   log(`D1 uuid = ${found.uuid}`)
-  return found.uuid
+  return { uuid: found.uuid, ids: new Set(list.map((d) => d.uuid)) }
 }
 
 /**
- * 确保 KV 命名空间存在并返回 id。
+ * 确保 KV 命名空间存在并返回 id 与账号里全部 KV id。
  *
  * `kv namespace list` 直接输出 JSON（无需 `--json`）。wrangler 可能给 title 加
- * `"<worker>-"` 前缀，故按"等于 RATE_LIMIT 或以 -RATE_LIMIT 结尾"匹配，兼容两种命名。
+ * `"<worker>-"` 前缀，故按"等于 RATE_LIMIT / 等于 worker 名 / 以 -RATE_LIMIT 结尾"匹配，
+ * 兼容三种命名——第三种是**一键部署按钮**按 worker 名建出来的命名空间，认领它免得留孤儿。
  */
 function ensureKv() {
   log(`建 KV 命名空间 ${KV_TITLE}（已存在则复用）`)
@@ -144,7 +155,11 @@ function ensureKv() {
     'wrangler kv namespace list',
   )
   const found = list.find(
-    (n) => n.title === KV_TITLE || n.title === `${D1_NAME}-${KV_TITLE}` || n.title?.endsWith(`-${KV_TITLE}`),
+    (n) =>
+      n.title === KV_TITLE ||
+      n.title === `${D1_NAME}-${KV_TITLE}` ||
+      n.title === D1_NAME ||
+      n.title?.endsWith(`-${KV_TITLE}`),
   )
   if (found === undefined) {
     // 与 ensureD1 同理：create 失败 + list 找不到 = create 真失败，以 create 原始报错为主因。
@@ -158,17 +173,21 @@ function ensureKv() {
     throw new StepError()
   }
   log(`KV id = ${found.id}`)
-  return found.id
+  return { id: found.id, ids: new Set(list.map((n) => n.id)) }
 }
 
 /**
  * 把两个 id 写回 wrangler.toml。
  *
- * 只替换**仍是全零占位**的那一行；若已是真实 id（非全零）则跳过——既幂等，又绝不
- * 覆盖人已填好的真实值。`=` 两侧的行内空白用 `[ \t]*`（非 `\s*`）精确匹配；KV 的 id
- * 额外锚定 `[[kv_namespaces]]` 块（见下）；一律用函数式替换避免 id 里的 `$` 被当成替换模式。
+ * 改写条件：配置里的 id 是**占位**（全零或仓库默认 id），**或者它在账号里已经不存在**
+ * （`existing` 里没有它）。后者是一键部署按钮留下的坑：按钮 provision 失败时会把新 id
+ * 写进配置、却没把库建出来，只认占位就会跳过写回、让构建继续打向死 id。
+ * 配置指向一个**仍然存在**的库/命名空间则跳过——既幂等，又绝不覆盖人已填好的真实值。
+ *
+ * `=` 两侧的行内空白用 `[ \t]*`（非 `\s*`）精确匹配；KV 的 id 额外锚定 `[[kv_namespaces]]`
+ * 块（见下）；一律用函数式替换避免 id 里的 `$` 被当成替换模式。
  */
-function patchWranglerToml(dbId, kvId) {
+function patchWranglerToml(db, kv) {
   log('把 id 写回 wrangler.toml')
   let toml = readFileSync(WRANGLER_TOML, 'utf8')
 
@@ -178,11 +197,11 @@ function patchWranglerToml(dbId, kvId) {
     process.stderr.write('\n✗ wrangler.toml 里找不到 database_id 行\n')
     throw new StepError()
   }
-  if (d1Match[2] === D1_PLACEHOLDER) {
-    toml = toml.replace(d1Re, (_m, p1, _p2, p3) => `${p1}${dbId}${p3}`)
-    log('  database_id 已写入')
+  if (D1_PLACEHOLDERS.has(d1Match[2]) || !db.ids.has(d1Match[2])) {
+    toml = toml.replace(d1Re, (_m, p1, _p2, p3) => `${p1}${db.uuid}${p3}`)
+    log(`  database_id 已写入（原值 ${d1Match[2]}）`)
   } else {
-    log(`  database_id 已是真实值（${d1Match[2]}），跳过`)
+    log(`  database_id 已是有效值（${d1Match[2]}），跳过`)
   }
 
   // KV 的 id 必须锚定在 `[[kv_namespaces]]` 块内：裸的行首 `id = "<32hex>"` 可能先撞上
@@ -194,11 +213,11 @@ function patchWranglerToml(dbId, kvId) {
     process.stderr.write('\n✗ wrangler.toml 里找不到 KV 的 id 行\n')
     throw new StepError()
   }
-  if (kvMatch[2] === KV_PLACEHOLDER) {
-    toml = toml.replace(kvRe, (_m, p1, _p2, p3) => `${p1}${kvId}${p3}`)
-    log('  KV id 已写入')
+  if (KV_PLACEHOLDERS.has(kvMatch[2]) || !kv.ids.has(kvMatch[2])) {
+    toml = toml.replace(kvRe, (_m, p1, _p2, p3) => `${p1}${kv.id}${p3}`)
+    log(`  KV id 已写入（原值 ${kvMatch[2]}）`)
   } else {
-    log(`  KV id 已是真实值（${kvMatch[2]}），跳过`)
+    log(`  KV id 已是有效值（${kvMatch[2]}），跳过`)
   }
 
   writeFileSync(WRANGLER_TOML, toml)
@@ -235,9 +254,9 @@ function printFinish(deployOut) {
 
 function main() {
   log('cf-hub 一键部署开始')
-  const dbId = ensureD1()
-  const kvId = ensureKv()
-  patchWranglerToml(dbId, kvId)
+  const db = ensureD1()
+  const kv = ensureKv()
+  patchWranglerToml(db, kv)
 
   // `--resources-only`：只建 D1/KV 并写回 id，迁移/部署交给后续步骤。
   // CI（deploy.yml）用它复用同一份幂等逻辑，避免在 YAML 里再抄一遍建库/改 wrangler.toml。

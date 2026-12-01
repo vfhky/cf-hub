@@ -1,9 +1,9 @@
 /**
- * 测试夹具：把首次运行会写入的五行 meta 直接播种进 D1（plan Task 5）。
+ * 测试夹具：把首次运行会写入的六行 meta 直接播种进 D1（plan Task 5）。
  *
  * 各测试文件原先往 `env` 塞 4 个 secret 来通过 fail-closed 启动校验；配置面收口到
- * 单个 `TOKEN_PASSPHRASE` 后，管理员凭据、会话密钥、加密盐/校验值改由 meta 承载，
- * 故测试改为在 `beforeEach` 里调一次本函数播种这五行，替掉"塞 4 个 secret"的做法。
+ * 单个 `TOKEN_PASSPHRASE` 后，管理员凭据、会话密钥、加密盐/校验值/迭代数改由 meta 承载，
+ * 故测试改为在 `beforeEach` 里调一次本函数播种这六行，替掉"塞 4 个 secret"的做法。
  *
  * 用 `env.DB`（真 D1）而非 `test/helpers/memory-db.ts`：meta 的 SQL 形状（`key`/`value`
  * 主键 + UPSERT）内存库不支持，且 `getEncKey`/`getSessionSecret` 走的是真 D1 路径。
@@ -14,7 +14,12 @@
 import { exec } from '../../src/db/client'
 import { META_KEYS } from '../../src/services/meta'
 import { generateSalt, hashPassword } from '../../src/crypto/password'
-import { deriveKey, generateEncKeySalt, makeKeyCheck } from '../../src/crypto/token'
+import {
+  deriveKey,
+  generateEncKeySalt,
+  makeKeyCheck,
+  KEY_DERIVATION_ITERATIONS,
+} from '../../src/crypto/token'
 
 /** meta 写入语句（存在即覆盖），与 `services/meta.ts` 的 UPSERT 同形。 */
 const UPSERT_SQL =
@@ -36,10 +41,11 @@ export interface SeedSetupOptions {
 }
 
 /**
- * 播种首次运行的五行 meta：管理员用户名、口令 hash、会话密钥、加密盐、加密校验值。
+ * 播种首次运行的六行 meta：管理员用户名、口令 hash、会话密钥、加密盐、加密校验值、迭代数。
  *
  * 加密盐/校验值与 `getEncKey` 的产物对齐：盐随机生成、校验值用**加密口令**（非管理员
- * 密码）派生的密钥加密固定明文——故 `getEncKey` 启动时能命中缓存/复核通过，不会 503。
+ * 密码）按 `KEY_DERIVATION_ITERATIONS` 派生的密钥加密固定明文——故 `getEncKey` 启动时
+ * 能命中缓存/复核通过，不会 503。
  */
 export async function seedSetup(db: D1Database, options: SeedSetupOptions): Promise<void> {
   const passwordHash = await hashPassword(options.password, generateSalt())

@@ -7,7 +7,7 @@
  * 不变量：
  * - 不回显用户名/密码/任何配置值：错误提示是固定串，由路由决定，不含用户输入。
  * - 表单 `method="post"` 提交到 `/login`，字段名固定 `username`/`password`。
- * - 无内联脚本/内联样式（严格 CSP 的前提，§7.5/§7.2）。
+ * - 无内联脚本/内联样式（严格 CSP 的前提，§7.5/§7.2）：样式只走 `/assets/app.css`。
  */
 
 import { escapeHtml } from './html'
@@ -29,19 +29,30 @@ export function loginPage(options: LoginPageOptions = {}): string {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<meta name="robots" content="noindex,nofollow">
 <title>登录 · cf-hub</title>
+<link rel="stylesheet" href="/assets/app.css">
 </head>
 <body>
-<main>
-<h1>cf-hub 登录</h1>
+<main class="card">
+<div class="brand"><span class="mark" aria-hidden="true"></span><span class="brand-name">cf-hub</span></div>
+<p class="eyebrow">Sign in</p>
+<h1>登录控制台</h1>
+<p class="lede">跨账号的 Zone 与 Workers 自定义域，一屏看全。</p>
 ${errorBlock}
 <form method="post" action="/login">
+<div class="field">
 <label for="username">用户名</label>
 <input id="username" name="username" type="text" autocomplete="username" required>
+</div>
+<div class="field">
 <label for="password">密码</label>
 <input id="password" name="password" type="password" autocomplete="current-password" required>
-<button type="submit">登录</button>
+</div>
+<button class="btn btn-primary" type="submit">登录</button>
 </form>
+<p class="hint">连续失败会按 IP 限流并指数退避。</p>
 </main>
 </body>
 </html>

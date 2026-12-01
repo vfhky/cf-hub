@@ -27,12 +27,13 @@ import { seedSetup, clearMeta } from '../helpers/seed'
 import { issueSession } from '../../src/auth/session'
 import { setZoneSyncRuntime } from '../../src/modules/zone/sync'
 import { securityHeaders, internalErrorResponse, logDetail, errorRedaction } from '../../src/middleware/security'
+import { normalizeOrigin, acceptableOrigins } from '../../src/middleware/csrf'
 import type { TestMigration } from '../global-setup'
 
 const migrations = inject('migrations')
 
 /** 假配置：口令是测试占位值（非真实密钥）；管理员凭据/会话密钥/盐由 seedSetup 播种进 meta。 */
-const TOKEN_PASSPHRASE = 'test-passphrase'
+const TOKEN_PASSPHRASE = 'test-passphrase-for-cf-hub-vitest-suite'
 const USERNAME = 'admin'
 const PASSWORD = 'correct horse battery staple'
 
@@ -122,7 +123,7 @@ function get(path: string, auth = true): Promise<Response> {
 function post(
   path: string,
   body: URLSearchParams,
-  opts: { auth?: boolean; formCookie?: boolean; origin?: string | null } = {},
+  opts: { auth?: boolean; formCookie?: boolean; origin?: string | null; fetchSite?: string } = {},
 ): Promise<Response> {
   const headers: Record<string, string> = {
     'content-type': 'application/x-www-form-urlencoded',
@@ -130,6 +131,7 @@ function post(
   if (opts.auth !== false) headers.cookie = cookie
   if (opts.formCookie === true) headers.cookie = `${cookie}; ${createForm.cookie}`
   if (opts.origin !== null) headers.origin = opts.origin ?? 'https://cf-hub.test'
+  if (opts.fetchSite !== undefined) headers['sec-fetch-site'] = opts.fetchSite
   return SELF.fetch(`https://cf-hub.test${path}`, {
     method: 'POST',
     headers,
@@ -206,6 +208,83 @@ describe('安全响应头（spec §7.5）', () => {
   })
 })
 
+describe('全站样式（外部样式表，严格 CSP 的前提）', () => {
+  it('GET /assets/app.css → 200 + text/css', async () => {
+    const res = await SELF.fetch('https://cf-hub.test/assets/app.css')
+    expect(res.status).toBe(200)
+    expect(res.headers.get('content-type')).toContain('text/css')
+    const css = await res.text()
+    expect(css).toContain('.card')
+    // 样式表里不该出现内联脚本/事件属性之类的东西。
+    expect(css).not.toContain('<script')
+  })
+
+  it('未登录也能取到样式（/login 与 /setup 依赖它）', async () => {
+    const res = await SELF.fetch('https://cf-hub.test/assets/app.css')
+    expect(res.status).toBe(200)
+    expect(res.headers.get('location')).toBeNull()
+  })
+
+  it('/login 页面链到外部样式表（无内联 style）', async () => {
+    const res = await SELF.fetch('https://cf-hub.test/login')
+    const html = await res.text()
+    expect(html).toContain('href="/assets/app.css"')
+    expect(html).not.toContain('<style')
+    expect(html).not.toContain('style=')
+  })
+
+  it('/dashboard 同样链到外部样式表（全站统一）', async () => {
+    const res = await get('/dashboard')
+    expect(res.status).toBe(200)
+    const html = await res.text()
+    expect(html).toContain('href="/assets/app.css"')
+    expect(html).not.toContain('<style')
+    expect(html).not.toContain('style=')
+  })
+})
+
+describe('Origin 归一化与 Host 兜底（csrf 单元测试）', () => {
+  it('normalizeOrigin 消除大小写 / 尾点 / 默认端口差异', () => {
+    expect(normalizeOrigin('https://CF-HUB.TEST')).toBe('https://cf-hub.test')
+    expect(normalizeOrigin('https://cf-hub.test.')).toBe('https://cf-hub.test')
+    expect(normalizeOrigin('https://cf-hub.test:443')).toBe('https://cf-hub.test')
+    expect(normalizeOrigin('http://cf-hub.test:80')).toBe('http://cf-hub.test')
+    // 非默认端口保留。
+    expect(normalizeOrigin('https://cf-hub.test:8443')).toBe('https://cf-hub.test:8443')
+  })
+
+  it('normalizeOrigin 对无法解析的输入返回 null（含 Origin: null）', () => {
+    expect(normalizeOrigin('null')).toBeNull()
+    expect(normalizeOrigin('')).toBeNull()
+    expect(normalizeOrigin('javascript:alert(1)')).toBeNull()
+  })
+
+  it('acceptableOrigins 含 request.url 的源与 Host 头拼出的源', () => {
+    expect(acceptableOrigins('https://cf-hub.test', 'cf-hub.test')).toEqual([
+      'https://cf-hub.test',
+      'https://cf-hub.test',
+    ])
+    // Host 与 request.url 主机名不同时，两者都在候选里（代理改写场景）。
+    expect(acceptableOrigins('https://internal.cf.test', 'cf-hub.test')).toEqual([
+      'https://internal.cf.test',
+      'https://internal.cf.test'.replace('internal.cf.test', 'cf-hub.test'),
+    ])
+    // 无 Host 头时只有 request.url 的源。
+    expect(acceptableOrigins('https://cf-hub.test', undefined)).toEqual(['https://cf-hub.test'])
+  })
+
+  it('acceptableOrigins 含 Host + X-Forwarded-Proto 拼出的源（自定义域名 + 非严格 TLS）', () => {
+    // request.url 是 http（边缘到 Worker 走 http），浏览器 Origin 是 https。
+    expect(acceptableOrigins('http://cf-hub.example.com', 'cf-hub.example.com', 'https')).toEqual([
+      'http://cf-hub.example.com',
+      'http://cf-hub.example.com',
+      'https://cf-hub.example.com',
+    ])
+    // 缺 forwardedProto 时不追加。
+    expect(acceptableOrigins('http://cf-hub.example.com', 'cf-hub.example.com')).toHaveLength(2)
+  })
+})
+
 describe('Origin 校验：跨站变更请求被拒（spec §7.5）', () => {
   it('Origin 不匹配 → 403，且不落到路由（CF 0 次、D1 无变更）', async () => {
     const res = await post(
@@ -235,6 +314,82 @@ describe('Origin 校验：跨站变更请求被拒（spec §7.5）', () => {
       '/zones',
       new URLSearchParams({ name: 'evil.example.com', account: ACCT_A, confirm_token: createForm.token }),
       { formCookie: true, origin: 'https://cf-hub.test.evil.example' },
+    )
+    expect(res.status).toBe(403)
+  })
+
+  // 归一化只消除等价写法（大小写 / FQDN 尾点 / 默认端口），不做前缀后缀匹配。
+  it('Origin 主机名大小写不同 → 放行（DNS 大小写不敏感）', async () => {
+    const res = await post(
+      '/zones',
+      new URLSearchParams({ name: 'new.example.com', account: ACCT_A, confirm_token: createForm.token }),
+      { formCookie: true, origin: 'https://CF-HUB.TEST' },
+    )
+    expect(res.status).toBe(200)
+  })
+
+  it('Origin 带 FQDN 尾点（https://cf-hub.test.）→ 放行（尾点主机名等价）', async () => {
+    const res = await post(
+      '/zones',
+      new URLSearchParams({ name: 'new.example.com', account: ACCT_A, confirm_token: createForm.token }),
+      { formCookie: true, origin: 'https://cf-hub.test.' },
+    )
+    expect(res.status).toBe(200)
+  })
+
+  it('Origin 带显式默认端口（https://cf-hub.test:443）→ 放行', async () => {
+    const res = await post(
+      '/zones',
+      new URLSearchParams({ name: 'new.example.com', account: ACCT_A, confirm_token: createForm.token }),
+      { formCookie: true, origin: 'https://cf-hub.test:443' },
+    )
+    expect(res.status).toBe(200)
+  })
+
+  it('Origin 无法解析（Origin: null）→ 403', async () => {
+    const res = await post(
+      '/zones',
+      new URLSearchParams({ name: 'evil.example.com', account: ACCT_A, confirm_token: createForm.token }),
+      { formCookie: true, origin: 'null' },
+    )
+    expect(res.status).toBe(403)
+  })
+
+  // Sec-Fetch-Site 是浏览器自填的禁止头（脚本无法伪造），用来兜住
+  // 「不发 Origin」与「request.url 主机名被部署环境改写」两类现实情况。
+  it('Origin 缺失但 Sec-Fetch-Site: same-origin → 放行（浏览器自证同源）', async () => {
+    const res = await post(
+      '/zones',
+      new URLSearchParams({ name: 'new.example.com', account: ACCT_A, confirm_token: createForm.token }),
+      { formCookie: true, origin: null, fetchSite: 'same-origin' },
+    )
+    expect(res.status).toBe(200)
+  })
+
+  it('Origin 不匹配但 Sec-Fetch-Site: same-origin → 放行（代理改写 request.url 场景）', async () => {
+    const res = await post(
+      '/zones',
+      new URLSearchParams({ name: 'new.example.com', account: ACCT_A, confirm_token: createForm.token }),
+      { formCookie: true, origin: 'https://internal.proxy.test', fetchSite: 'same-origin' },
+    )
+    expect(res.status).toBe(200)
+  })
+
+  it('Origin 不匹配且 Sec-Fetch-Site: cross-site → 403（跨站仍然拦住）', async () => {
+    const res = await post(
+      '/zones',
+      new URLSearchParams({ name: 'evil.example.com', account: ACCT_A, confirm_token: createForm.token }),
+      { formCookie: true, origin: 'https://evil.example', fetchSite: 'cross-site' },
+    )
+    expect(res.status).toBe(403)
+    expect(globalThis.fetch).toHaveBeenCalledTimes(0)
+  })
+
+  it('Sec-Fetch-Site: same-site（同注册域但不同源）→ 403（只认 same-origin）', async () => {
+    const res = await post(
+      '/zones',
+      new URLSearchParams({ name: 'evil.example.com', account: ACCT_A, confirm_token: createForm.token }),
+      { formCookie: true, origin: 'https://evil.example', fetchSite: 'same-site' },
     )
     expect(res.status).toBe(403)
   })
@@ -337,7 +492,7 @@ describe('错误响应统一脱敏（spec §7.5）', () => {
     const res = internalErrorResponse('req-1')
     expect(res.status).toBe(500)
     expect(res.headers.get('cache-control')).toBe('no-store')
-    return expect(res.text()).resolves.toBe('internal_error_500 (请求 ID: req-1)')
+    return expect(res.text()).resolves.toContain('internal_error_500 (请求 ID: req-1)')
   })
 
   it('错误响应体绝不回显密钥/密文/nonce/账号数据（A1）', async () => {

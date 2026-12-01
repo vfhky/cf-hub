@@ -3,8 +3,9 @@
  *
  * GET  /setup：未完成则渲染表单；已完成 302 /login（向导只走一次，完成后不再展示空表单）。
  * POST /setup：已完成直接 302 /login（幂等，重复提交不覆盖已建凭据）；否则取 form 三字段，
- *   任一为空或两次密码不一致 → 200 重渲染带错误（不写库）；通过则派生口令 hash，交
- *   `services/meta` 的 `writeSetupCredentials` 落库（三行 meta 同事务），302 /login。
+ *   任一为空、两次密码不一致、或口令短于 `MIN_ADMIN_PASSWORD_LENGTH` → 200 重渲染带错误
+ *   （不写库）；通过则派生口令 hash，交 `services/meta` 的 `writeSetupCredentials` 落库
+ *   （三行 meta 同事务），302 /login。
  *
  * 不变量：
  * - 明文密码只在 `hashPassword` 调用期间被使用，不落盘、不进日志、不回显、不进错误链。
@@ -20,11 +21,15 @@ import { Hono } from 'hono'
 import { createMiddleware } from 'hono/factory'
 import { isSetupComplete, writeSetupCredentials } from '../services/meta'
 import { generateSalt, hashPassword } from '../crypto/password'
+import { MIN_ADMIN_PASSWORD_LENGTH } from '../config'
 import { setupPage } from '../views/setup'
 import type { Env, Variables } from '../index'
 
 /** 校验失败提示。固定串，不含任何用户输入（空字段与两次不一致共用一条，不泄露哪一项错）。 */
 const SETUP_ERROR_BODY = '请填写用户名和密码，且两次密码需一致'
+
+/** 口令强度不足提示。固定串：只带阈值常量，绝不含口令本身或其实际长度（不回显用户输入）。 */
+const SETUP_PASSWORD_TOO_SHORT_BODY = `管理员口令至少需 ${MIN_ADMIN_PASSWORD_LENGTH} 字符`
 
 /**
  * 请求路径是否落在 `/setup` 命名空间（含尾斜杠、重复斜杠、`%2f` 编码等变体）。
@@ -92,6 +97,12 @@ export function setupRoute(options: SetupRouteOptions): Hono<{ Bindings: Env; Va
     // 任一为空或两次不一致 → 200 重渲染带错误，不写库；错误串不含用户输入，密码不回显。
     if (user === '' || pass === '' || confirm === '' || pass !== confirm) {
       return c.html(setupPage({ error: SETUP_ERROR_BODY }), 200)
+    }
+
+    // 10k 迭代下抗暴破靠口令熵（非迭代数），故管理员口令强制 ≥32 字符——这是未鉴权访客
+    // 唯一能直接猛敲的凭据（/login）。短口令拒收，不写库；错误串只带阈值，不含口令或其长度。
+    if (pass.length < MIN_ADMIN_PASSWORD_LENGTH) {
+      return c.html(setupPage({ error: SETUP_PASSWORD_TOO_SHORT_BODY }), 200)
     }
 
     // 明文密码只在这次 hashPassword 调用期间被使用；盐每部署随机，hash 串自包含。

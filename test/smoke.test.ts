@@ -31,8 +31,9 @@ const migrations = inject('migrations')
 
 /** 假配置：口令是测试占位值（非真实密钥）；管理员凭据/会话密钥/盐由 seedSetup 播种进 meta。 */
 const USERNAME = 'admin'
-const PASSWORD = 'correct horse battery staple'
-const TOKEN_PASSPHRASE = 'test-passphrase'
+/** 管理员口令 ≥32 字符：/setup 强制下限（见 config.MIN_ADMIN_PASSWORD_LENGTH），端到端用例须满足。 */
+const PASSWORD = 'correct horse battery staple 12345'
+const TOKEN_PASSPHRASE = 'test-passphrase-for-cf-hub-vitest-suite'
 
 /** Token 明文替身（非真实凭据）；断言它绝不出现在任何响应体里。 */
 const PLAINTEXT = 'cf-token-plaintext-canary-0123456789'
@@ -545,7 +546,9 @@ describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可
     try {
       const res = await SELF.fetch('https://cf-hub.test/setup')
       expect(res.status).toBe(503)
-      expect(await res.text()).toBe('配置错误')
+      const body = await res.text()
+      expect(body).toContain('配置错误')
+      expect(body).toContain('<!doctype html>')
     } finally {
       ;(env as unknown as Record<string, unknown>).TOKEN_PASSPHRASE = saved
     }

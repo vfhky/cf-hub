@@ -4,7 +4,7 @@ dist/
 worker-env.d.ts
 .env
 .env.*
-!.env.example
+!.dev.vars.example
 .dev.vars
 *.log
 .DS_Store

@@ -22,7 +22,9 @@ describe('bootstrap: fail-closed', () => {
     for (const path of ['/', '/setup', '/login', '/zones', '/anything']) {
       const res = await SELF.fetch(`https://cf-hub.test${path}`)
       expect(res.status, path).toBe(503)
-      expect(await res.text(), path).toBe('配置错误')
+      const body = await res.text()
+      expect(body, path).toContain('配置错误')
+      expect(body, path).toContain('<!doctype html>')
     }
   })
 
@@ -40,7 +42,7 @@ describe('bootstrap: fail-closed', () => {
   it('写请求同样被拦下，不落到路由（无写副作用、无 404）', async () => {
     const res = await SELF.fetch('https://cf-hub.test/accounts', { method: 'POST' })
     expect(res.status).toBe(503)
-    expect(await res.text()).toBe('配置错误')
+    expect(await res.text()).toContain('配置错误')
   })
 })
 

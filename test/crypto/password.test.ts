@@ -2,7 +2,8 @@
  * 密码校验（spec §7.4；plan Task 5）。
  *
  * 核心不变量：
- * - PBKDF2-SHA256 ≥600k 迭代（OWASP 2023 建议），盐存 hash 串内（每部署随机）。
+ * - PBKDF2-SHA256 10k 迭代（免费档 10ms CPU 预算内，前提是口令 ≥32 字符），
+ *   盐存 hash 串内（每部署随机）；校验时从串里读迭代数。
  * - 比较走常数时间：长度不同也不提前返回（只返回 false，不抛）。
  * - hash 串是自包含的（算法/迭代/盐/校验值），verifyPassword 不需要额外参数。
  * - 错误密码一律 false，不抛、不降级；错误信息不含密码/hash（防 A1/A2）。
@@ -30,9 +31,12 @@ describe('password: PBKDF2-SHA256 + 常数时间比较', () => {
     expect(await verifyPassword(hash, 'wrong')).toBe(false)
   })
 
-  it('迭代次数 ≥600k（OWASP 2023）且写进 hash 串', async () => {
+  it('PBKDF2_ITERATIONS 是导出常量（10k，免费档 10ms CPU 预算内）', () => {
+    expect(PBKDF2_ITERATIONS).toBe(10_000)
+  })
+
+  it('hash 串自包含：算法/迭代/盐/校验值，迭代数写进串内', async () => {
     const hash = await hashPassword('pw', 's'.repeat(16))
-    expect(PBKDF2_ITERATIONS).toBeGreaterThanOrEqual(600_000)
     // 自包含格式：pbkdf2-sha256$<iterations>$<salt-b64>$<dk-b64>
     const parts = hash.split('$')
     expect(parts[0]).toBe('pbkdf2-sha256')

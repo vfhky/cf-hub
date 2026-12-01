@@ -43,7 +43,7 @@ function fakeCtx(): ExecutionContext {
 }
 
 /** 假配置：口令是测试占位值（非真实密钥）；管理员凭据/会话密钥/盐由 seedSetup 播种进 meta。 */
-const TOKEN_PASSPHRASE = 'test-passphrase'
+const TOKEN_PASSPHRASE = 'test-passphrase-for-cf-hub-vitest-suite'
 const USERNAME = 'admin'
 const PASSWORD = 'correct horse battery staple'
 

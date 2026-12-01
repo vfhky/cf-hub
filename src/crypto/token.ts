@@ -13,11 +13,11 @@
 const NONCE_BYTES = 12
 
 /**
- * PBKDF2 迭代次数（口令 → AES 密钥）。OWASP 2023 对 PBKDF2-SHA256 的建议下限 600k。
- *
+ * PBKDF2 迭代次数（口令 → AES 密钥）。10k 是为了塞进 Cloudflare 免费档单次请求 10ms
+ * CPU 预算（迭代数再高会超时）。前提是加密口令 ≥32 字符，抗暴破靠口令熵而非迭代数。
  * 导出而非写死：免费档 CPU 吃紧时需一处可调，不各处分叉。
  */
-export const KEY_DERIVATION_ITERATIONS = 600_000
+export const KEY_DERIVATION_ITERATIONS = 10_000
 
 /** 加密密钥盐字节数。16 字节 = 128 bit，足够。 */
 export const ENC_KEY_SALT_BYTES = 16
@@ -32,10 +32,10 @@ const ENC_KEY_BYTES = 32
 const KEY_CHECK_PLAINTEXT = 'cf-hub key check v1'
 
 /**
- * 派生密钥缓存：只缓存一个 (盐, 密钥)。缓存键是**盐不是口令**——口令明文绝不
- * 进模块层（不变量）。换盐即 miss，重新派生。
+ * 派生密钥缓存：只缓存一个 (缓存键, 密钥)。缓存键是盐而非口令——口令明文绝不进模块层
+ * （不变量）。换盐即 miss，重新派生。
  */
-let cache: { salt: string; key: CryptoKey } | null = null
+let cache: { cacheKey: string; key: CryptoKey } | null = null
 
 /** 解密失败统一抛这个错。消息是固定串，绝不含明文/密文/密钥（防 A1 泄露）。 */
 export class DecryptError extends Error {
@@ -64,13 +64,13 @@ export function generateEncKeySalt(): string {
 }
 
 /**
- * 用口令 + 盐派生 AES-256-GCM 密钥（PBKDF2-SHA256，600k 迭代）。
+ * 用口令 + 盐派生 AES-256-GCM 密钥（PBKDF2-SHA256，`KEY_DERIVATION_ITERATIONS` 迭代）。
  *
- * 命中缓存直接返回**同一个** `CryptoKey` 对象（缓存键是盐）；换盐即重新派生。
+ * 命中缓存直接返回**同一个** `CryptoKey` 对象；缓存键是盐——换盐即 miss、重新派生。
  * 口令明文只在本函数入参期间存在，绝不缓存、不落盘、不进日志/错误链。
  */
 export async function deriveKey(passphrase: string, saltB64: string): Promise<CryptoKey> {
-  if (cache !== null && cache.salt === saltB64) return cache.key
+  if (cache !== null && cache.cacheKey === saltB64) return cache.key
 
   const keyMaterial = await crypto.subtle.importKey(
     'raw',
@@ -91,7 +91,7 @@ export async function deriveKey(passphrase: string, saltB64: string): Promise<Cr
     false,
     ['encrypt', 'decrypt'],
   )
-  cache = { salt: saltB64, key }
+  cache = { cacheKey: saltB64, key }
   return key
 }
 

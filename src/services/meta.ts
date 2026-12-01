@@ -1,9 +1,9 @@
 /**
  * 元数据层：meta 表的读写与"首次启动是否完成"判定（spec §11；plan Task 1）。
  *
- * meta 存的是**非密钥的运行时配置**（盐、口令校验值、管理员用户名与 hash、
- * 会话密钥）。账号 Token 的加密密钥不在这里——它由 `TOKEN_PASSPHRASE` + 本表的
- * 盐派生（缺该 secret 即拒绝服务，fail-closed），密钥本身绝不落库。
+ * meta 存的是**非密钥的运行时配置**（盐、口令校验值、管理员用户名与 hash、会话密钥）。
+ * 账号 Token 的加密密钥不在这里——它由 `TOKEN_PASSPHRASE` + 本表的盐派生（缺该 secret
+ * 即拒绝服务，fail-closed），密钥本身绝不落库。
  *
  * 写操作走裸 prepared statement（`?` 绑定，绝不拼接 SQL），与 `db/client.ts`
  * 的两个原语一致，不引入第三套。

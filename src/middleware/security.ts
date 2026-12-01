@@ -23,6 +23,7 @@
 
 import { createMiddleware } from 'hono/factory'
 import { redact } from '../services/mutation'
+import { errorPage } from '../views/error'
 import type { Env, Variables } from '../index'
 
 /**
@@ -84,13 +85,20 @@ export function withSecurityHeaders(res: Response): Response {
  * 不构成泄露。反过来，错误消息/堆栈一律不进响应体（spec §7.5）。
  */
 export function internalErrorResponse(requestId: string): Response {
-  return new Response(`${INTERNAL_ERROR_CODE}_500 (请求 ID: ${requestId})`, {
-    status: 500,
-    headers: {
-      'content-type': 'text/plain; charset=utf-8',
-      'cache-control': 'no-store',
+  return new Response(
+    errorPage({
+      title: '服务内部错误',
+      message: `${INTERNAL_ERROR_CODE}_500 (请求 ID: ${requestId})`,
+      hint: '请稍后重试；如持续出现，请带上请求 ID 联系部署者。',
+    }),
+    {
+      status: 500,
+      headers: {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-store',
+      },
     },
-  })
+  )
 }
 
 /** 详情进服务端日志前先脱敏 + 截断（spec §7.5"详情只进服务端日志且经脱敏"）。 */

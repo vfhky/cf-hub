@@ -19,6 +19,8 @@ export interface TestMigration {
 declare module 'vitest' {
   export interface ProvidedContext {
     migrations: TestMigration[]
+    // wrangler.toml 原文：测试体跑在 workerd 里读不到仓库文件，故在此（Node）读好传入。
+    wranglerToml: string
   }
 }
 
@@ -35,4 +37,5 @@ export async function setup(project: { provide: (key: string, value: unknown) =>
         .filter((q) => q !== ''),
     }))
   project.provide('migrations', migrations)
+  project.provide('wranglerToml', readFileSync(join(process.cwd(), 'wrangler.toml'), 'utf8'))
 }

@@ -42,7 +42,7 @@ function fakeCtx(): ExecutionContext {
 }
 
 /** 假配置：口令是测试占位值（非真实密钥）；管理员凭据/会话密钥/盐由 seedSetup 播种进 meta。 */
-const TOKEN_PASSPHRASE = 'test-passphrase'
+const TOKEN_PASSPHRASE = 'test-passphrase-for-cf-hub-vitest-suite'
 const USERNAME = 'admin'
 const PASSWORD = 'correct horse battery staple'
 
@@ -376,6 +376,9 @@ describe('POST /zones：建 zone 走 MutationService（spec §9、A3）', () => 
     )
     const body = await res.text()
     expect(res.status).toBe(200)
+    // 写成功后**原地重渲染列表**（完整页面 + 样式表），不是一行字的结果页。
+    expect(body).toContain('<!doctype html>')
+    expect(body).toContain('href="/assets/app.css"')
     // 建 Zone 不做激活状态机：只把 CF 分配的 NS 显示出来（spec §2）。
     expect(body).toContain('ns1.new.net')
     expect(body).toContain('ns2.new.net')

@@ -1,8 +1,9 @@
 /**
  * 配置基座（spec §7.1、§10）。
  *
- * fail-closed：缺 `TOKEN_PASSPHRASE`（或为空）即抛 `ConfigError`，绝不默认放行。
- * 本模块不读 process.env、不写日志、不回显任何值——错误信息只带 secret 名字。
+ * fail-closed：缺 `TOKEN_PASSPHRASE`（或为空、或短于 `MIN_PASSPHRASE_LENGTH`）即抛
+ * `ConfigError`，绝不默认放行。本模块不读 process.env、不写日志、不回显任何值——错误信息只带
+ * secret 名字（与阈值），绝不含值。
  *
  * 配置面已收口到单个 `TOKEN_PASSPHRASE`（spec §7.2 的部署简化）：账号 Token 的
  * 加密密钥由口令 + 每部署随机盐派生（`services/secrets.ts` 的 `getEncKey`），
@@ -17,6 +18,22 @@ export type RequiredSecret = (typeof REQUIRED_SECRETS)[number]
 
 /** subrequest 预算缺省值（免费档，spec §10）。可被 SUBREQUEST_BUDGET 覆盖。 */
 export const DEFAULT_SUBREQUEST_BUDGET = 50
+
+/**
+ * 口令最小长度（字符）。PBKDF2 迭代数为 10k（塞进免费档 CPU 预算），抗暴破靠口令熵而非
+ * 迭代数，故强制 ≥32 字符；短口令视为配置错误（fail-closed），绝不放行。
+ */
+export const MIN_PASSPHRASE_LENGTH = 32
+
+/**
+ * 管理员登录口令最小长度（字符）。
+ *
+ * 与 `MIN_PASSPHRASE_LENGTH` 同源的"靠熵不靠迭代数"约束：PBKDF2 迭代数为 10k（塞进免费档
+ * CPU 预算），抗暴破改由输入熵承担——10k 仅对高熵口令安全。管理员口令是整套系统里唯一未鉴权
+ * 互联网访客能直接猛敲 `/login` 的凭据（仅靠熵 + IP 限流兜底），故此长度下限是这份安全前提的
+ * 承重墙：短口令必须当配置错误拒收，绝不建库放行。
+ */
+export const MIN_ADMIN_PASSWORD_LENGTH = 32
 
 export interface Config {
   /** 操作员口令：派生账号 Token 加密密钥用（`getEncKey`），明文不落盘。 */
@@ -67,8 +84,14 @@ function parseBudget(raw: string | undefined): number {
 }
 
 export function loadConfig(env: ConfigEnv): Config {
+  const tokenPassphrase = requireSecret(env, 'TOKEN_PASSPHRASE')
+  // 10k 迭代下抗暴破靠口令熵（非迭代数），故强制 ≥32 字符；短口令是配置错误而非"放行"。
+  // 文案只带名字与阈值，绝不含口令值（防 A1 泄露）。
+  if (tokenPassphrase.length < MIN_PASSPHRASE_LENGTH) {
+    throw new ConfigError(`TOKEN_PASSPHRASE 至少需 ${MIN_PASSPHRASE_LENGTH} 字符`)
+  }
   const config = {
-    TOKEN_PASSPHRASE: requireSecret(env, 'TOKEN_PASSPHRASE'),
+    TOKEN_PASSPHRASE: tokenPassphrase,
     SUBREQUEST_BUDGET: parseBudget(env.SUBREQUEST_BUDGET),
   }
   return config

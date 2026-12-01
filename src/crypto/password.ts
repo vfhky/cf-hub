@@ -1,10 +1,9 @@
 /**
  * 密码校验（spec §7.4、§10；plan Task 5）。
  *
- * WebCrypto PBKDF2-SHA256，600k 迭代（OWASP 2023 建议），每部署随机盐
- * （盐存 hash 串内，故 hash 串自包含：`pbkdf2-sha256$<iters>$<salt>$<dk>`）。
- * 比较用常数时间：长度不同也不提前返回，统一走完再比，避免因长度/前缀
- * 短路泄露信息（A2 防线的一部分）。
+ * WebCrypto PBKDF2-SHA256，默认 10k 迭代，每部署随机盐（盐存 hash 串内，故 hash
+ * 串自包含：`pbkdf2-sha256$<iters>$<salt>$<dk>`）。比较用常数时间：长度不同也不提前
+ * 返回，统一走完再比，避免因长度/前缀短路泄露信息（A2 防线的一部分）。
  *
  * 不变量：
  * - 密码明文只在调用期间以 `Uint8Array`/字符串存在，不落盘、不进日志、不进错误链。
@@ -12,8 +11,13 @@
  * - 本模块不读 env、不写 D1；管理员口令 hash（meta 里的 `adminPasswordHash`）由调用方（登录）传入。
  */
 
-/** PBKDF2 迭代次数。OWASP 2023 对 PBKDF2-SHA256 的建议下限是 600k。 */
-export const PBKDF2_ITERATIONS = 600_000
+/**
+ * PBKDF2 迭代次数。10k 是为了塞进 Cloudflare 免费档单次请求 10ms CPU 预算（迭代数再高会
+ * 超时）。代价是抗暴破改由口令熵承担：前提是管理员口令 ≥32 字符。
+ * hash 串自带迭代数（`pbkdf2-sha256$<iters>$<salt>$<dk>`），校验时从串里读，故调这个常量
+ * 不影响已生成的 hash。
+ */
+export const PBKDF2_ITERATIONS = 10_000
 
 /** 随机盐字节数。16 字节 = 128 bit，足够。 */
 export const SALT_BYTES = 16
@@ -61,7 +65,7 @@ export function generateSalt(): string {
   return toBase64(crypto.getRandomValues(new Uint8Array(SALT_BYTES)))
 }
 
-/** 把密码 + 盐派生为 32 字节密钥（PBKDF2-SHA256，600k 迭代）。 */
+/** 把密码 + 盐派生为 32 字节密钥（PBKDF2-SHA256，迭代数由调用方给）。 */
 async function derive(password: string, salt: Uint8Array, iterations: number): Promise<Uint8Array> {
   const keyMaterial = await crypto.subtle.importKey(
     'raw',

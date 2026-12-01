@@ -28,7 +28,7 @@
  * - 未登录由 `index.ts` 的 `authMiddleware` 拦在 `/zones` 前缀上（本模块不重复鉴权）。
  */
 
-import { Hono } from 'hono'
+import { Hono, type Context } from 'hono'
 import { setCookie } from 'hono/cookie'
 import type { ModuleDeps } from '../types'
 import type { Env, Variables } from '../../index'
@@ -48,10 +48,8 @@ import { syncZones, ZONE_SYNC_TASK_ID } from './sync'
 /**
  * 建 Zone 表单的二次确认 token 存放的 Cookie 名（HttpOnly，双提交的"期望值"侧）。
  *
- * 定义已收敛到 `middleware/csrf.ts`（各模块共用一份实现）；这里保留再导出，兼容既有
- * 以 `modules/zone/routes` 为来源的引用。
+ * 定义在 `middleware/csrf.ts`（各模块共用一份实现）。
  */
-export { CONFIRM_COOKIE_NAME }
 
 /**
  * 二次确认 Cookie 的有效期（秒）：10 分钟。
@@ -227,7 +225,7 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
       ],
       audit: { action: 'zone.create', target: zoneId, result: 'ok' },
       cfSummary,
-      html: `<div class="zone">已创建 ${escapeHtml(name)}（分配的 NS: ${escapeHtml(assignedNs ?? '—')}）</div>`,
+      html: `<div class="notice">已创建 ${escapeHtml(name)}（分配的 NS: ${escapeHtml(assignedNs ?? '—')}）</div>`,
     }
   }
 
@@ -289,12 +287,21 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
         statements: [...statements, scopeStmt],
         audit: { action, target: zoneId, result: 'ok' },
         cfSummary,
-        html: `<div class="zone">${action === 'zone.pause' ? '已暂停' : '已删除'} ${escapeHtml(zoneId)}</div>`,
+        html: `<div class="notice">${action === 'zone.pause' ? '已暂停' : '已删除'} ${escapeHtml(zoneId)}</div>`,
       }
     }
   }
 
-  app.get('/', async (c) => {
+  /**
+   * 渲染 Zone 页并下发新的二次确认 Cookie。
+   *
+   * GET 与写操作的 POST 共用：写完后**原地重渲染列表**（顶部显示管线产出的结果片段），
+   * 而不是跳到一个只有一行字的结果页——用户建完还能继续建，列表也立刻反映变更。
+   */
+  async function renderPage(
+    c: Context<{ Bindings: Env; Variables: Variables }>,
+    noticeHtml?: string,
+  ): Promise<Response> {
     const [accounts, zones] = await Promise.all([loadAccounts(db), loadZones(db)])
     // 全页共用一个二次确认 token：表单回传值与 Cookie 里的期望值一致（双提交）。
     // 每行一个 token 会与 Cookie 不一致 → 行操作永远被拒（评审 Critical 1）。
@@ -308,8 +315,10 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
       maxAge: CONFIRM_COOKIE_MAX_AGE_SECONDS,
     })
     // 行映射与 `/dashboard` 共用一份（`renderZonePage`），避免两处走偏。
-    return c.html(renderZonePage(accounts, zones, confirmToken))
-  })
+    return c.html(renderZonePage(accounts, zones, confirmToken, noticeHtml))
+  }
+
+  app.get('/', (c) => renderPage(c))
 
   app.post('/', async (c) => {
     const form = await c.req.formData().catch(() => null)
@@ -339,7 +348,7 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
             })
           : applyCreate(ctx, req, { rowId: accountId, accountId: accountCfId }, zoneName),
     )
-    return c.html(result.html)
+    return renderPage(c, result.html)
   })
 
   app.post('/:id/pause', async (c) => {
@@ -364,7 +373,7 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
             })
           : applyChange('zone.pause', zoneId, account)(ctx, req),
     )
-    return c.html(result.html)
+    return renderPage(c, result.html)
   })
 
   app.post('/:id/delete', async (c) => {
@@ -388,7 +397,7 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
             })
           : applyChange('zone.delete', zoneId, account)(ctx, req),
     )
-    return c.html(result.html)
+    return renderPage(c, result.html)
   })
 
   app.post('/sync', async (c) => {
@@ -418,7 +427,7 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
         lockOwned: true,
       }),
     )
-    return c.html('<div class="notice">已排队</div>')
+    return renderPage(c, '<div class="notice">已排队</div>')
   })
 
 

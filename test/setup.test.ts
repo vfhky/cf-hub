@@ -12,6 +12,7 @@
  * 核心断言：
  * - GET 渲染表单（含 `name="username"`）；POST 写三行 meta 后 302 /login 且 isSetupComplete。
  * - 两次密码不一致 / 空表单 / 缺 password_confirm → 200 回显错误、不写库（防空密码管理员）。
+ * - 口令短于 32 字符 → 200 回显错误、不写库；恰好 32 字符 → 成功建库（10k 迭代下靠熵兜底）。
  * - 完成后 GET/POST 都 302 /login 且 meta 整表逐行不变（向导只走一次，不覆盖凭据）。
  * - 完成后 `/setup` 命名空间变体（尾斜杠、双斜杠、`%2f`）同样 302 /login，不渲染表单、不写库。
  * - 任何响应都不回显密码明文（A1）。
@@ -26,7 +27,10 @@ import type { TestMigration } from './global-setup'
 const migrations = inject('migrations')
 
 /** 假配置：口令是测试占位值（非真实密钥）；仅为越过 `index.ts` 的 fail-closed 启动校验。 */
-const TOKEN_PASSPHRASE = 'test-passphrase'
+const TOKEN_PASSPHRASE = 'test-passphrase-for-cf-hub-vitest-suite'
+
+/** 合法管理员口令：32 位十六进制串（恰好 32 字符，满足 ≥32 下限），成功路径复用。 */
+const VALID_PASSWORD = '0123456789abcdef0123456789abcdef'
 
 beforeEach(async () => {
   await applyD1Migrations(env.DB, migrations)
@@ -65,11 +69,16 @@ describe('/setup 首次运行引导', () => {
   it('GET /setup 渲染表单', async () => {
     const res = await SELF.fetch('https://x/setup', { method: 'GET' })
     expect(res.status).toBe(200)
-    expect(await res.text()).toContain('name="username"')
+    const html = await res.text()
+    expect(html).toContain('name="username"')
+    // 样式走外部样式表（严格 CSP `style-src 'self'` 不允许内联样式）。
+    expect(html).toContain('href="/assets/app.css"')
+    expect(html).not.toContain('<style')
+    expect(html).not.toContain('style=')
   })
 
   it('POST /setup 写入管理员凭据后会话密钥，并跳 /login', async () => {
-    const res = await postSetup({ username: 'admin', password: 'pw', password_confirm: 'pw' })
+    const res = await postSetup({ username: 'admin', password: VALID_PASSWORD, password_confirm: VALID_PASSWORD })
     expect(res.status).toBe(302)
     expect(res.headers.get('location')).toBe('/login')
     expect(await isSetupComplete(env.DB)).toBe(true)
@@ -110,8 +119,35 @@ describe('/setup 首次运行引导', () => {
     expect(credRows).toHaveLength(0)
   })
 
+  // 10k 迭代下抗暴破靠口令熵：短口令必须拒收，否则等于亲手建出"弱在 10k"的管理员凭据，
+  // 而 /login 是未鉴权互联网访客唯一能直接猛敲的入口。
+  it('口令短于 32 字符不写库并回显错误（不回显口令）', async () => {
+    // 先 GET 触发启动期 meta 写入（会话密钥/盐/校验值/迭代数），快照才能把"处理器写没写库"
+    // 与启动写入区分开——否则首个请求的启动行会混进 before/after 比对。
+    await SELF.fetch('https://x/setup', { method: 'GET' })
+    const before = await metaRows()
+
+    const short = 'abcdefghijklmnopqrstuvwxyz01234' // 31 字符，差一位
+    const res = await postSetup({ username: 'admin', password: short, password_confirm: short })
+    expect(res.status).toBe(200)
+    const body = await res.text()
+    expect(body).toContain('管理员口令至少需 32 字符')
+    expect(body).not.toContain(short) // 不回显口令明文（A1）
+    expect(await isSetupComplete(env.DB)).toBe(false)
+    expect(await metaRows()).toEqual(before) // 处理器未写任何 meta 行
+  })
+
+  it('口令恰好 32 字符时成功建库并跳 /login（下边界含等于）', async () => {
+    const exact = 'abcdefghijklmnopqrstuvwxyz012345' // 恰好 32 字符
+    expect(exact.length).toBe(32)
+    const res = await postSetup({ username: 'admin', password: exact, password_confirm: exact })
+    expect(res.status).toBe(302)
+    expect(res.headers.get('location')).toBe('/login')
+    expect(await isSetupComplete(env.DB)).toBe(true)
+  })
+
   it('完成后 GET/POST /setup 均不写库（302 /login）', async () => {
-    const done = await postSetup({ username: 'admin', password: 'pw', password_confirm: 'pw' })
+    const done = await postSetup({ username: 'admin', password: VALID_PASSWORD, password_confirm: VALID_PASSWORD })
     expect(done.status).toBe(302)
     const before = await metaRows()
 
@@ -129,7 +165,7 @@ describe('/setup 首次运行引导', () => {
   })
 
   it('完成后 /setup 命名空间变体（尾斜杠、双斜杠、%2f）均不渲染表单、不写库', async () => {
-    await postSetup({ username: 'admin', password: 'pw', password_confirm: 'pw' })
+    await postSetup({ username: 'admin', password: VALID_PASSWORD, password_confirm: VALID_PASSWORD })
     const before = await metaRows()
 
     // 这些变体不命中精确 `/setup` 路由，若只守精确路径会落到默认 404 而绕过完成闸门；

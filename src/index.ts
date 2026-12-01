@@ -11,12 +11,16 @@
  */
 
 import { Hono } from 'hono'
+import { setCookie } from 'hono/cookie'
 import { TrieRouter } from 'hono/router/trie-router'
 import { ConfigError, loadConfig, type Config, type ConfigEnv } from './config'
 import { loginRoute } from './auth/login'
 import { authMiddleware } from './auth/middleware'
 import { logoutRoute } from './auth/logout'
 import { setupRoute, setupNamespaceGate } from './setup/routes'
+import { APP_CSS } from './views/styles'
+import { accountsRoutes } from './accounts/routes'
+import { errorPage } from './views/error'
 import { getEncKey, getSessionSecret } from './services/secrets'
 import { getMeta, isSetupComplete, META_KEYS } from './services/meta'
 import type { SessionPayload } from './auth/session'
@@ -25,12 +29,12 @@ import { runSync, type SyncWork } from './sync/runner'
 import { query } from './db/client'
 import { registry } from './modules/registry'
 import type { ModuleManifest } from './modules/types'
-import { zoneRoutes } from './modules/zone/routes'
+import { zoneRoutes, CONFIRM_COOKIE_MAX_AGE_SECONDS } from './modules/zone/routes'
 import { setZoneSyncRuntime } from './modules/zone/sync'
 import { workerDomainRoutes } from './modules/workers-domain/routes'
 import { setWorkerDomainSyncRuntime } from './modules/workers-domain/sync'
 import { securityHeaders, withSecurityHeaders, errorRedaction } from './middleware/security'
-import { csrfProtect } from './middleware/csrf'
+import { csrfProtect, CONFIRM_COOKIE_NAME } from './middleware/csrf'
 import { newConfirmToken } from './services/mutation'
 import { renderDashboardFromRows } from './views/dashboard-view'
 import type { AccountRow, ZoneRow } from './modules/zone/routes'
@@ -80,7 +84,7 @@ export async function collectPendingSync(
     // 按 task 找模块：模块 id 对应 `sync_runs.task`，模块声明的 sync.taskId
     // 才是真正的任务标识。
     const module = modules.find((m) => m.id === row.task || m.sync?.taskId === row.task)
-    // 未注册的 task（历史遗留/手工插入）跳过，不阻塞其它。
+    // 未注册的 task（残留行/手工插入）跳过，不阻塞其它。
     // `SyncTaskDef.work` 是必填项（类型上就没有 `run`），故只判模块是否注册：
     // 原先"有 run 没 work 就被静默跳过"的陷阱已由类型关闭。
     if (module?.sync === undefined) continue
@@ -97,16 +101,20 @@ export async function collectPendingSync(
 /** 请求上下文上挂载的、已校验过的配置与会话（路由从这里取，不再碰原始 env）。 */
 export type Variables = { config: Config; session: SessionPayload }
 
-/** 启动校验失败时的响应体。刻意固定：不含 secret 名、不含堆栈、不含原因。 */
-const CONFIG_ERROR_BODY = '配置错误'
-
-/** fail-closed 响应：503 + 纯文本，绝不回显任何配置值。安全头照挂（不因报错掉防护）。 */
+/** fail-closed 响应：503 + 卡片页，绝不回显任何配置值、secret 名或原因。安全头照挂。 */
 function configErrorResponse(): Response {
   return withSecurityHeaders(
-    new Response(CONFIG_ERROR_BODY, {
-      status: 503,
-      headers: { 'content-type': 'text/plain; charset=utf-8' },
-    }),
+    new Response(
+      errorPage({
+        title: '配置错误',
+        message: '配置错误',
+        hint: '请检查 Worker 的 secret 配置是否完整后重试。',
+      }),
+      {
+        status: 503,
+        headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
+      },
+    ),
   )
 }
 
@@ -207,6 +215,16 @@ export default {
     app.use(setupNamespaceGate({ db: env.DB }))
     app.route('/', setupRoute({ db: env.DB }))
 
+    // 全站样式（spec §7.5：严格 CSP `style-src 'self'`，样式必须是外部样式表）：
+    // **公开路由，必须挂在鉴权中间件之前**——否则未登录的 /login 与首次运行的 /setup
+    // 拿不到样式，页面会退化成裸 HTML。
+    app.get('/assets/app.css', (c) =>
+      c.body(APP_CSS, 200, {
+        'content-type': 'text/css; charset=utf-8',
+        'cache-control': 'public, max-age=3600',
+      }),
+    )
+
     // 受保护路由：无有效会话 → 302 /login。登录路由（/login）是公开的，不在列表里，
     // 否则未登录 POST /login 会被拦成 302 → 重定向死循环。
     //
@@ -214,7 +232,7 @@ export default {
     // 每个前缀挂两个形状：`/zones` 本身 + `/zones/*` 全部子路径（TrieRouter 的 `*`
     // 只匹配子路径，不含前缀本身）。
     const authMw = authMiddleware({ db: env.DB, sessionSecret })
-    const PROTECTED_PREFIXES = ['/dashboard', '/zones', '/worker-domains', '/logout']
+    const PROTECTED_PREFIXES = ['/dashboard', '/accounts', '/zones', '/worker-domains', '/logout']
     for (const prefix of PROTECTED_PREFIXES) {
       app.use(prefix, authMw)
       app.use(`${prefix}/*`, authMw)
@@ -238,6 +256,9 @@ export default {
     )
     // 登出（spec §7.3 精确吊销）：吊销当前会话的 jti 并清 Cookie。
     app.route('/', logoutRoute({ db: env.DB }))
+
+    // 账号管理（spec §7.2）：添加/删除 Cloudflare 账号，Token 只以密文落库。
+    app.route('/accounts', accountsRoutes({ db: env.DB, tokenEncKey }))
 
     // Zone 模块（spec §8）：路由依赖经参数注入（窄注入，模块不读 env）。
     // 同步任务的 db/key 是运行时资源，经 setZoneSyncRuntime 注入（SyncTaskDef 无参）。
@@ -277,11 +298,37 @@ export default {
           'SELECT account_id, domain, worker_name, zone, status FROM worker_domains',
         ),
       ])
-      // 全页共用一个二次确认 token（与两个模块页面同一约定）；期望值侧的 Cookie
-      // 由各模块路由在各自前缀下下发，故这里只负责渲染。
+      // 全页共用一个二次确认 token（与两个模块页面同一约定）。
+      //
+      // **期望值侧的 Cookie 必须在这里下发**：账号表单渲染在本页（`/dashboard`、`/`），
+      // 而两个模块路由只在各自前缀（`/zones`、`/worker-domains`）下发同名 Cookie——
+      // 没有这一条，`POST /accounts` 的 `readConfirmCookie` 恒为 undefined，双提交必拒。
+      //
+      // 本页 Cookie 用 `path: '/'`；模块页用更长的 path。同名 Cookie 在请求头里按
+      // path 长度降序排列（RFC 6265 §5.4），故 `readConfirmCookie` 取到的总是当前页
+      // 那一个，多标签页也不会串。
       const confirmToken = newConfirmToken()
+      setCookie(c, CONFIRM_COOKIE_NAME, confirmToken, {
+        httpOnly: true,
+        secure: true,
+        sameSite: 'Strict',
+        path: '/',
+        maxAge: CONFIRM_COOKIE_MAX_AGE_SECONDS,
+      })
       return c.html(renderDashboardFromRows({ accounts, zones, domains }, confirmToken))
     })
+
+    // 未匹配任何路由：卡片页 404（原先落到 Hono 默认的纯文本 404，与全站风格脱节）。
+    app.notFound((c) =>
+      c.html(
+        errorPage({
+          title: '页面不存在',
+          message: '404 Not Found',
+          hint: '请检查地址是否正确。',
+        }),
+        404,
+      ),
+    )
 
     return app.fetch(request, env, ctx)
   },

@@ -5,10 +5,27 @@
   "type": "module",
   "description": "跨账号 Cloudflare 管理控制台（单 Worker，自部署）",
   "license": "MIT",
+  "cloudflare": {
+    "label": "cf-hub",
+    "products": [
+      "Workers",
+      "D1",
+      "KV"
+    ],
+    "categories": [
+      "storage"
+    ],
+    "docs_url": "https://github.com/vfhky/cf-hub",
+    "bindings": {
+      "TOKEN_PASSPHRASE": {
+        "description": "账号 Token 的加密口令，**至少 32 字符**。用 `openssl rand -base64 32` 生成，或写一句记得住的长口令。它只在派生密钥那一瞬存在，不落盘、不进日志；泄露等于全部账号 Token 可被解密。"
+      }
+    }
+  },
   "scripts": {
     "dev": "wrangler dev",
     "setup": "node scripts/setup.mjs",
-    "deploy": "wrangler deploy",
+    "deploy": "node scripts/setup.mjs --resources-only && wrangler d1 migrations apply DB --remote && wrangler deploy",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p test/tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest",

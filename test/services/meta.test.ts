@@ -12,6 +12,8 @@ import { exec } from '../../src/db/client'
 import type { TestMigration } from '../global-setup'
 
 const migrations = inject('migrations')
+// wrangler.toml 原文由 global-setup（Node 侧）读好传入：workerd 里读不到仓库文件。
+const wranglerToml = inject('wranglerToml')
 
 beforeEach(async () => {
   await applyD1Migrations(env.DB, migrations)
@@ -72,5 +74,19 @@ describe('meta 表', () => {
   it('只有 hash 没有用户名时仍为 false（半写入自愈）', async () => {
     await setMeta(env.DB, META_KEYS.adminPasswordHash, 'pbkdf2-sha256$1$c2FsdA==$ZGs=')
     expect(await isSetupComplete(env.DB)).toBe(false)
+  })
+
+  // 迁移幂等：重复 apply 不抛、无副作用（全新部署与重跑都安全）。
+  it('迁移可重复执行且无副作用', async () => {
+    await applyD1Migrations(env.DB, migrations)
+    await applyD1Migrations(env.DB, migrations)
+  })
+
+  // 一键部署约定：wrangler.toml 提交的默认资源 id 必须是合法格式且非全零占位——
+  // 全零会让 `wrangler deploy` 打到不存在的资源；按钮 provision 后会改写这些 id。
+  it('wrangler.toml 默认资源 id 非全零且格式合法', () => {
+    expect(wranglerToml).toMatch(/database_id = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"/)
+    expect(wranglerToml).toMatch(/id = "[0-9a-f]{32}"/)
+    expect(wranglerToml).not.toContain('0000000000000000000000000000000')
   })
 })

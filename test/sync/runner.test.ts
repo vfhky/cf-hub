@@ -35,7 +35,7 @@ import type { TestMigration } from '../global-setup'
 const migrations = inject('migrations')
 
 /** 测试用假口令（非真实密钥），只在运行时塞进 env 以通过 fail-closed 校验。 */
-const TOKEN_PASSPHRASE = 'test-passphrase'
+const TOKEN_PASSPHRASE = 'test-passphrase-for-cf-hub-vitest-suite'
 
 /** 构造一个最小的 ExecutionContext（只用到 waitUntil）。 */
 function fakeCtx(): ExecutionContext {

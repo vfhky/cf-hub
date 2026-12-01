@@ -77,8 +77,8 @@ describe('token: 口令派生密钥 + 密钥校验', () => {
   const ROW = 'A'
   const PLAINTEXT = 'secret'
 
-  it('KEY_DERIVATION_ITERATIONS 是导出常量（免费档 CPU 需一处可调）', () => {
-    expect(KEY_DERIVATION_ITERATIONS).toBe(600_000)
+  it('KEY_DERIVATION_ITERATIONS 是导出常量（10k，免费档 CPU 需一处可调）', () => {
+    expect(KEY_DERIVATION_ITERATIONS).toBe(10_000)
   })
 
   it('generateEncKeySalt 产出 16 字节的 base64', () => {
