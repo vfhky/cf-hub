@@ -11,8 +11,9 @@
  *
  * 核心断言：
  * - GET 渲染表单（含 `name="username"`）；POST 写三行 meta 后 302 /login 且 isSetupComplete。
- * - 两次密码不一致 → 200 回显错误、不写库。
- * - 完成后 GET/POST 都 302 /login 且不改 meta 行数（向导只走一次）。
+ * - 两次密码不一致 / 空表单 / 缺 password_confirm → 200 回显错误、不写库（防空密码管理员）。
+ * - 完成后 GET/POST 都 302 /login 且 meta 整表逐行不变（向导只走一次，不覆盖凭据）。
+ * - 完成后 `/setup` 命名空间变体（尾斜杠、双斜杠、`%2f`）同样 302 /login，不渲染表单、不写库。
  * - 任何响应都不回显密码明文（A1）。
  */
 import { describe, it, expect, beforeEach, inject } from 'vitest'
@@ -62,6 +63,11 @@ function postSetup(fields: Record<string, string>): Promise<Response> {
   })
 }
 
+/** 读全部 meta 行（按 key 排序的 key/value 对）：用于断言"整表逐行不变"，而非只比行数。 */
+function metaRows(): Promise<{ key: string; value: string }[]> {
+  return query<{ key: string; value: string }>(env.DB, 'SELECT key, value FROM meta ORDER BY key')
+}
+
 describe('/setup 首次运行引导', () => {
   it('GET /setup 渲染表单', async () => {
     const res = await SELF.fetch('https://x/setup', { method: 'GET' })
@@ -83,22 +89,56 @@ describe('/setup 首次运行引导', () => {
     expect(await isSetupComplete(env.DB)).toBe(false)
   })
 
+  // 盯住"任一为空"的三道空串检查：若删掉它们、只剩 `pass !== confirm`，空表单（pass 与
+  // confirm 都是空串、彼此相等）会畅通无阻地建出一个空密码管理员。以下两例各守一条路径。
+  it('空表单不写库并回显错误（防空密码管理员）', async () => {
+    const res = await postSetup({})
+    expect(res.status).toBe(200)
+    expect(await res.text()).toContain('两次密码需一致')
+    expect(await isSetupComplete(env.DB)).toBe(false)
+    expect(await metaRows()).toHaveLength(0)
+  })
+
+  it('缺 password_confirm 不写库并回显错误', async () => {
+    const res = await postSetup({ username: 'admin', password: 'pw' })
+    expect(res.status).toBe(200)
+    expect(await res.text()).toContain('两次密码需一致')
+    expect(await isSetupComplete(env.DB)).toBe(false)
+    expect(await metaRows()).toHaveLength(0)
+  })
+
   it('完成后 GET/POST /setup 均不写库（302 /login）', async () => {
     const done = await postSetup({ username: 'admin', password: 'pw', password_confirm: 'pw' })
     expect(done.status).toBe(302)
-    const before = await query<{ key: string }>(env.DB, 'SELECT key FROM meta')
+    const before = await metaRows()
 
     const get = await SELF.fetch('https://x/setup', { method: 'GET', redirect: 'manual' })
     expect(get.status).toBe(302)
     expect(get.headers.get('location')).toBe('/login')
 
-    // 换一个用户名再 POST：若幂等失效会覆盖凭据/加行，行数变化即被抓到。
+    // 换一个用户名再 POST：若幂等失效会覆盖凭据/加行。逐行比对 key/value（非仅行数），
+    // 故"行数不变但 adminUsername 被改写"这类缺陷也会被抓住。
     const post = await postSetup({ username: 'root', password: 'newpw', password_confirm: 'newpw' })
     expect(post.status).toBe(302)
     expect(post.headers.get('location')).toBe('/login')
 
-    const after = await query<{ key: string }>(env.DB, 'SELECT key FROM meta')
-    expect(after.length).toBe(before.length)
+    expect(await metaRows()).toEqual(before)
+  })
+
+  it('完成后 /setup 命名空间变体（尾斜杠、双斜杠、%2f）均不渲染表单、不写库', async () => {
+    await postSetup({ username: 'admin', password: 'pw', password_confirm: 'pw' })
+    const before = await metaRows()
+
+    // 这些变体不命中精确 `/setup` 路由，若只守精确路径会落到默认 404 而绕过完成闸门；
+    // 命名空间闸门须让它们同样 302 /login（不可达），且绝不渲染表单、绝不写库。
+    for (const path of ['https://x/setup/', 'https://x//setup', 'https://x/setup%2f']) {
+      const res = await SELF.fetch(path, { method: 'GET', redirect: 'manual' })
+      expect(res.status, path).toBe(302)
+      expect(res.headers.get('location'), path).toBe('/login')
+      expect(await res.text(), path).not.toContain('name="username"')
+    }
+
+    expect(await metaRows()).toEqual(before)
   })
 
   it('setup 页不回显密码', async () => {

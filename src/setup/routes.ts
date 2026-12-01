@@ -10,11 +10,14 @@
  * - 明文密码只在 `hashPassword` 调用期间被使用，不落盘、不进日志、不回显、不进错误链。
  * - **本路由不直接写 D1**（CLAUDE.md"模块不直接写 D1"）：落库经服务层 `writeSetupCredentials`，
  *   路由不拼 meta 行、不开 batch、不生成会话密钥。
+ * - 完成后整个 `/setup` 命名空间不可达：精确路径由处理器闸门守，尾斜杠/双斜杠/`%2f` 等变体
+ *   由 `setupNamespaceGate`（挂在 `index.ts`）在路由之前守，杜绝绕过。
  * - CSRF（Origin 校验）由 `index.ts` 统一挂载，本路由不重复校验。
  * - 本路由不读 env、不打 CF。
  */
 
 import { Hono } from 'hono'
+import { createMiddleware } from 'hono/factory'
 import { isSetupComplete, writeSetupCredentials } from '../services/meta'
 import { generateSalt, hashPassword } from '../crypto/password'
 import { setupPage } from '../views/setup'
@@ -22,6 +25,36 @@ import type { Env, Variables } from '../index'
 
 /** 校验失败提示。固定串，不含任何用户输入（空字段与两次不一致共用一条，不泄露哪一项错）。 */
 const SETUP_ERROR_BODY = '请填写用户名和密码，且两次密码需一致'
+
+/**
+ * 请求路径是否落在 `/setup` 命名空间（含尾斜杠、重复斜杠、`%2f` 编码等变体）。
+ *
+ * 归一化后比较：先解码 `%2f`、再折叠连续斜杠，然后判 `=== '/setup'` 或 `startsWith('/setup/')`。
+ * 刻意不走 Hono 路由匹配：`/setup/`、`//setup`、`/setup%2f` 这些变体不命中 `/setup` 这条精确
+ * 路由，会落到默认 404 而**绕过** `isSetupComplete` 闸门；在路由之前归一化拦下它们，才能让
+ * "完成后整个 `/setup` 命名空间不可达"成立，也防止将来在 `/setup/` 前缀下加路由时重新开口。
+ */
+export function isSetupNamespace(pathname: string): boolean {
+  const normalized = pathname.replace(/%2f/gi, '/').replace(/\/{2,}/g, '/')
+  return normalized === '/setup' || normalized.startsWith('/setup/')
+}
+
+/**
+ * `/setup` 命名空间闸门中间件：完成后任何变体一律 302 /login，不渲染表单、不写库。
+ *
+ * 挂在 `index.ts`（鉴权之前、路由之前），只对本命名空间的路径查 `isSetupComplete`——其余
+ * 请求仅做一次字符串判断即放行，开销可忽略。精确 `/setup` 的 GET/POST 处理器仍各自保留
+ * `isSetupComplete` 检查（防御纵深：即便脱离本闸门单独挂载 setupRoute，精确路径也不漏）。
+ */
+export function setupNamespaceGate(options: { db: D1Database }) {
+  const { db } = options
+  return createMiddleware<{ Bindings: Env; Variables: Variables }>(async (c, next) => {
+    if (isSetupNamespace(c.req.path) && (await isSetupComplete(db))) {
+      return c.redirect('/login')
+    }
+    return next()
+  })
+}
 
 export interface SetupRouteOptions {
   /** D1 绑定（仅转交服务层，本路由不直接读写）。 */

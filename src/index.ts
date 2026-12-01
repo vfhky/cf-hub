@@ -15,7 +15,7 @@ import { ConfigError, loadConfig, type Config, type ConfigEnv } from './config'
 import { loginRoute } from './auth/login'
 import { authMiddleware } from './auth/middleware'
 import { logoutRoute } from './auth/logout'
-import { setupRoute } from './setup/routes'
+import { setupRoute, setupNamespaceGate } from './setup/routes'
 import type { SessionPayload } from './auth/session'
 import { Budget } from './services/budget'
 import { runSync, type SyncWork } from './sync/runner'
@@ -185,8 +185,11 @@ export default {
     app.use(csrfProtect({ expectedOrigin: new URL(request.url).origin }))
 
     // 首次运行引导（spec §7.2）：**公开路由，必须挂在鉴权中间件之前**——`/setup` 不在
-    // `PROTECTED_PREFIXES` 里，否则未登录访问会被 302 到 `/login`，而 `/login` 又依赖尚
+    // `PROTECTED_PREFIXES` 里，否则未登录访问会被 302 到 /login，而 `/login` 又依赖尚
     // 未创建的管理员，向导将永久不可达（首次部署锁死）。Task 5 的配置折叠在此挂载之上构建。
+    // 命名空间闸门先于路由：完成后 `/setup` 及其一切变体（尾斜杠、双斜杠、`%2f`）都 302 /login，
+    // 不落到默认 404 而绕过完成校验，也挡住将来在 `/setup/` 前缀下新增的路由。
+    app.use(setupNamespaceGate({ db: env.DB }))
     app.route('/', setupRoute({ db: env.DB }))
 
     // 受保护路由：无有效会话 → 302 /login。登录路由（/login）是公开的，不在列表里，
