@@ -10,6 +10,7 @@
  */
 
 import { Hono } from 'hono'
+import { TrieRouter } from 'hono/router/trie-router'
 import { ConfigError, loadConfig, type Config, type ConfigEnv } from './config'
 import { loginRoute } from './auth/login'
 import { authMiddleware } from './auth/middleware'
@@ -18,6 +19,9 @@ import { runSync, type SyncWork } from './sync/runner'
 import { query } from './db/client'
 import { registry } from './modules/registry'
 import type { ModuleManifest } from './modules/types'
+import { zoneRoutes } from './modules/zone/routes'
+import { setZoneSyncRuntime } from './modules/zone/sync'
+import { importKey } from './crypto/token'
 
 /** 本 Worker 的绑定。secret 名刻意不出现在这里（见 config.ts 的说明）。 */
 export interface Env extends ConfigEnv {
@@ -131,13 +135,32 @@ export default {
       throw err
     }
 
-    const app = new Hono<{ Bindings: Env; Variables: Variables }>()
+    // **必须显式用 TrieRouter（Hono 的坑，Task 12 踩到）**：默认的 RegExpRouter 会
+    // 把 `app.use(path, mw)` 当成"参数路由"来编（它按 `mw.length` 判断），而
+    // `createMiddleware` 产出的是 2 参函数 `(c, next)`——于是 `/zones` 被编成参数
+    // 路由，一旦再注册 `/zones/:id/pause` 这类真参数路由，`ALL /zones` 就再也匹配
+    // 不上，鉴权中间件**静默失效**（不是报错，是放行）。TrieRouter 按路径段匹配，
+    // 行为确定，这里直接指定（SmartRouter 会在 RegExpRouter 抛
+    // UnsupportedPathError 时回退到它，但显式指定更可预期）。
+    const app = new Hono<{ Bindings: Env; Variables: Variables }>({ router: new TrieRouter() })
     app.use(async (c, next) => {
       c.set('config', config)
       await next()
     })
 
-    // 登录路由（公开）：用户名+密码、限流、签发会话。secret 从已校验配置传入。
+    // 受保护路由：无有效会话 → 302 /login。登录路由（/login）是公开的，不在列表里，
+    // 否则未登录 POST /login 会被拦成 302 → 重定向死循环。
+    //
+    // 新增受保护前缀加进 `PROTECTED_PREFIXES`；必须注册在任何 `app.route()` 之前。
+    // 每个前缀挂两个形状：`/zones` 本身 + `/zones/*` 全部子路径（TrieRouter 的 `*`
+    // 只匹配子路径，不含前缀本身）。
+    const authMw = authMiddleware({ db: env.DB, sessionSecret: config.SESSION_SECRET })
+    const PROTECTED_PREFIXES = ['/dashboard', '/zones']
+    for (const prefix of PROTECTED_PREFIXES) {
+      app.use(prefix, authMw)
+      app.use(`${prefix}/*`, authMw)
+    }
+
     app.route(
       '/',
       loginRoute({
@@ -149,11 +172,22 @@ export default {
       }),
     )
 
-    // 受保护路由：无有效会话跳 /login。登录路由（/login）是公开的，必须豁免，
-    // 否则未登录 POST /login 会被拦成 302 → 重定向死循环。
-    // 业务路由在 Task 12/13 起挂在这之后。
-    app.use('/dashboard', authMiddleware({ db: env.DB, sessionSecret: config.SESSION_SECRET }))
-    app.get('/dashboard', (c) => c.html('<!doctype html><title>dashboard</title><h1>dashboard</h1>'))
+    // Zone 模块（spec §8）：路由依赖经参数注入（窄注入，模块不读 env）。
+    // 同步任务的 db/key 是运行时资源，经 setZoneSyncRuntime 注入（SyncTaskDef 无参）。
+    const tokenEncKey = await importKey(config.TOKEN_ENC_KEY)
+    setZoneSyncRuntime({ db: env.DB, key: tokenEncKey })
+    app.route(
+      '/zones',
+      zoneRoutes({
+        db: env.DB,
+        tokenEncKey: config.TOKEN_ENC_KEY,
+        subrequestBudget: config.SUBREQUEST_BUDGET,
+      }),
+    )
+
+    app.get('/dashboard', (c) =>
+      c.html('<!doctype html><title>dashboard</title><h1>dashboard</h1><a href="/zones">zones</a>'),
+    )
 
     return app.fetch(request, env, ctx)
   },

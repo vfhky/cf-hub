@@ -98,8 +98,21 @@ export function createMemoryDb(options: MemoryDbOptions = {}): MemoryDb {
   /** 建测试用表（等价于迁移建表）。 */
   function defineSchema(): void {
     define('accounts', ['id', 'name', 'cf_account_id', 'token_cipher', 'nonce', 'scopes', 'scopes_probed_at'])
-    define('zones', ['account_id', 'zone_id', 'name', 'status'])
+    // 与 migrations/0001_init.sql 的 zones 同列（Task 12 起模块会写全列）。
+    define('zones', [
+      'account_id',
+      'zone_id',
+      'name',
+      'status',
+      'ns_delegation',
+      'assigned_ns',
+      'expires_at',
+      'custom_domain_count',
+      'synced_at',
+    ])
     define('audit', ['ts', 'jti', 'account', 'action', 'target', 'result', 'request_id'])
+    // sync_runs：同步任务的审计行 + 全局锁行（Task 10 起 runSync 会写）。
+    define('sync_runs', ['id', 'task', 'status', 'cursor', 'started_at', 'finished_at'])
   }
 
   function runOne(sql: string, args: SqlValue[]): SqlValue[][] {
@@ -133,6 +146,16 @@ export function createMemoryDb(options: MemoryDbOptions = {}): MemoryDb {
       const t = tables.get(del[1]!)
       if (t === undefined) throw new Error(`memory-db 未定义的表: ${del[1]}`)
       t.rows.length = 0
+      return []
+    }
+    // DELETE FROM <表> WHERE <列> = ?（单条件）：测试清某一行（如释放全局锁）。
+    const delWhere = /^DELETE FROM (\w+) WHERE (\w+) = \?$/i.exec(text)
+    if (delWhere !== null) {
+      const t = tables.get(delWhere[1]!)
+      if (t === undefined) throw new Error(`memory-db 未定义的表: ${delWhere[1]}`)
+      const whereCol = delWhere[2]!
+      const whereValue = args[0] ?? null
+      t.rows = t.rows.filter((row) => row[whereCol] !== whereValue)
       return []
     }
     // UPDATE <表> SET <列> = ?[, <列> = ?] WHERE <列> = ?（单条件、? 占位符）。

@@ -12,6 +12,7 @@
  */
 
 import type { ModuleManifest } from './types'
+import { zoneManifest } from './zone/manifest'
 
 /**
  * 编译期模块注册表。
@@ -23,7 +24,7 @@ import type { ModuleManifest } from './types'
  * 在类型层面成立（`registry.push(...)` 编译不过，杜绝运行时插件），也让 `getModule`
  * 可以线性扫而无需担心快照与数组不同步（见 `getModule` 的说明）。
  */
-export const registry: readonly ModuleManifest[] = []
+export const registry: readonly ModuleManifest[] = [zoneManifest]
 
 /** 未知模块 id。消息里只有 id（模块标识不是敏感信息），不含任何配置值。 */
 export class UnknownModuleError extends Error {

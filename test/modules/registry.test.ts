@@ -61,9 +61,27 @@ describe('模块契约：ModuleManifest / RouteDef / SyncTaskDef', () => {
     }
   })
 
-  it('manifest 是纯数据：可 JSON 序列化（不含 D1 句柄/闭包/密钥）', () => {
+  it('manifest 是纯数据：序列化后只剩函数字段被丢掉（不含 D1 句柄/闭包/密钥）', () => {
+    // ModuleManifest 契约里 routes[].handler 与 sync.work 本就是函数（Task 8 的
+    // 类型如此），JSON 会丢掉它们。故断言的是"除函数外的一切都能原样往返"——
+    // 即 manifest 不夹带 D1 句柄、Token、闭包状态等不可序列化的东西。
     for (const m of registry) {
-      expect(JSON.parse(JSON.stringify(m))).toEqual(m)
+      const round = JSON.parse(JSON.stringify(m)) as Record<string, unknown>
+      // 顶层字段：除 routes/sync（含函数）外都要原样保留。
+      const { routes: _routes, sync: _sync, ...rest } = m as unknown as Record<string, unknown>
+      expect(round).toMatchObject(rest)
+      // routes：method/path 保留，handler（函数）被丢掉。
+      const roundRoutes = (round.routes ?? []) as Record<string, unknown>[]
+      expect(roundRoutes.map((r) => [r.method, r.path])).toEqual(
+        m.routes.map((r) => [r.method, r.path]),
+      )
+      for (const r of roundRoutes) expect(r.handler).toBeUndefined()
+      // sync：taskId 保留，work/run（函数）被丢掉。
+      if (m.sync !== undefined) {
+        const roundSync = round.sync as Record<string, unknown>
+        expect(roundSync.taskId).toBe(m.sync.taskId)
+        expect(roundSync.work).toBeUndefined()
+      }
     }
   })
 
@@ -100,14 +118,17 @@ describe('registry 编译期注册（C5）', () => {
     expect(() => getModule('no-such-module')).toThrow(UnknownModuleError)
   })
 
-  // 注册表当前为空（Task 8 只落机制）。Task 12 注册 zone 后把这里改回
-  // `expect(getModule('zone').id).toBe('zone')` / `.requiresScopes` 断言。
-  it.fails('registry 注册 zone 模块', () => {
+  // Task 12 已注册 zone：正向断言（原先的 it.fails 占位随之转正）。
+  it('registry 注册 zone 模块', () => {
     expect(getModule('zone').id).toBe('zone')
   })
 
-  it.fails('manifest 声明 requiresScopes', () => {
+  it('manifest 声明 requiresScopes', () => {
     expect(getModule('zone').requiresScopes).toContain('Zone:Write')
+  })
+
+  it('zone 模块声明了同步任务（Cron 派发扫得到）', () => {
+    expect(getModule('zone').sync?.taskId).toBe('syncZones')
   })
 })
 

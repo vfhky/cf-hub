@@ -15,7 +15,7 @@ const loginTestBindings = {
   ADMIN_USERNAME: 'admin',
   ADMIN_PASSWORD_HASH: 'test-hash-placeholder',
   SESSION_SECRET: 'test-session-secret-32-bytes-long',
-  TOKEN_ENC_KEY: 'test-token-enc-key-32-bytes-placeholder',
+  TOKEN_ENC_KEY: 'k'.repeat(32),
 }
 
 // 两个 project 用不同的绑定：
