@@ -13,14 +13,14 @@ import { importKey, encryptToken, decryptToken, DecryptError } from '../../src/c
 describe('token: AES-256-GCM + AAD', () => {
   it('AAD 绑定账号行 ID：A 的密文粘到 B 行解密失败', async () => {
     const key = await importKey('k'.repeat(32))
-    const { cipher, nonce } = await encryptToken(key, 'A', 'secret')
-    await expect(decryptToken(key, 'B', cipher, nonce)).rejects.toThrow(DecryptError)
+    const { cipher } = await encryptToken(key, 'A', 'secret')
+    await expect(decryptToken(key, 'B', cipher)).rejects.toThrow(DecryptError)
   })
 
   it('同账号行加解密往返成功', async () => {
     const key = await importKey('k'.repeat(32))
-    const { cipher, nonce } = await encryptToken(key, 'A', 'secret')
-    expect(await decryptToken(key, 'A', cipher, nonce)).toBe('secret')
+    const { cipher } = await encryptToken(key, 'A', 'secret')
+    expect(await decryptToken(key, 'A', cipher)).toBe('secret')
   })
 
   it('每次加密用独立随机 nonce（同明文同账号两行密文不同）', async () => {
@@ -33,23 +33,23 @@ describe('token: AES-256-GCM + AAD', () => {
 
   it('空明文也能往返（不抛、不误判）', async () => {
     const key = await importKey('k'.repeat(32))
-    const { cipher, nonce } = await encryptToken(key, 'A', '')
-    expect(await decryptToken(key, 'A', cipher, nonce)).toBe('')
+    const { cipher } = await encryptToken(key, 'A', '')
+    expect(await decryptToken(key, 'A', cipher)).toBe('')
   })
 
   it('密文被篡改（换行/改字节）解密失败，不降级', async () => {
     const key = await importKey('k'.repeat(32))
-    const { cipher, nonce } = await encryptToken(key, 'A', 'secret')
+    const { cipher } = await encryptToken(key, 'A', 'secret')
     // 翻转 base64 里的一个字节，GCM 标签校验必须失败。
     const tampered = (cipher[0] === 'A' ? 'B' : 'A') + cipher.slice(1)
-    await expect(decryptToken(key, 'A', tampered, nonce)).rejects.toThrow(DecryptError)
+    await expect(decryptToken(key, 'A', tampered)).rejects.toThrow(DecryptError)
   })
 
   it('错误信息不含明文/密文/密钥（不进错误链）', async () => {
     const key = await importKey('k'.repeat(32))
-    const { cipher, nonce } = await encryptToken(key, 'A', 'top-secret-plaintext')
+    const { cipher } = await encryptToken(key, 'A', 'top-secret-plaintext')
     try {
-      await decryptToken(key, 'B', cipher, nonce)
+      await decryptToken(key, 'B', cipher)
       throw new Error('应当抛 DecryptError')
     } catch (err) {
       expect(err).toBeInstanceOf(DecryptError)

@@ -71,29 +71,20 @@ export async function encryptToken(
 /**
  * 解密账号 Token。
  *
- * `cipher` 既接受自包含的 `nonce ‖ ciphertext ‖ tag` blob，也接受与 `nonce`
- * 分离的纯 ciphertext+tag（兼容 D1 的 token_cipher / nonce 两列布局）。
- * AAD = `accountRowId`；任何失败（换行、篡改、密钥不符）一律抛 `DecryptError`。
+ * `cipher` 是 `encryptToken` 产出的自包含 `nonce ‖ ciphertext ‖ tag` blob
+ * （base64）。AAD = `accountRowId`；任何失败（换行、篡改、密钥不符）一律抛
+ * `DecryptError`，不降级。
  */
 export async function decryptToken(
   key: CryptoKey,
   accountRowId: string,
   cipher: string,
-  nonce: string,
 ): Promise<string> {
   try {
     const blob = fromBase64(cipher)
-    let iv: Uint8Array
-    let sealed: Uint8Array
-    if (blob.length > NONCE_BYTES) {
-      // 自包含布局：前 12 字节是 nonce。
-      iv = blob.slice(0, NONCE_BYTES)
-      sealed = blob.slice(NONCE_BYTES)
-    } else {
-      // 分离布局：nonce 来自单独参数。
-      iv = fromBase64(nonce)
-      sealed = blob
-    }
+    // 自包含布局：前 12 字节是 nonce，其余是 ciphertext ‖ tag。
+    const iv = blob.slice(0, NONCE_BYTES)
+    const sealed = blob.slice(NONCE_BYTES)
     const aad = new TextEncoder().encode(accountRowId)
     const plain = await crypto.subtle.decrypt(
       { name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 },
