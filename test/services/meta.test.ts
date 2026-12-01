@@ -35,6 +35,25 @@ describe('meta 表', () => {
     expect(await getMeta(env.DB, 'no-such-key')).toBeNull()
   })
 
+  // 盯住 getMeta 的 `WHERE key = ?`：少了它，getMeta 会返回任意一行的值——
+  // 拿到错的盐派生出的 token key 解不开已存密文（账号 Token 全废），且 surfaced
+  // 成误导性的"口令不正确"。两个不同 key 各读各的，才能抓住"没按 key 过滤"。
+  it('两个不同 key 各读回各自的值（getMeta 按 key 过滤）', async () => {
+    await setMeta(env.DB, META_KEYS.encKeySalt, 'salt-aaa')
+    await setMeta(env.DB, META_KEYS.encKeyCheck, 'check-bbb')
+    expect(await getMeta(env.DB, META_KEYS.encKeySalt)).toBe('salt-aaa')
+    expect(await getMeta(env.DB, META_KEYS.encKeyCheck)).toBe('check-bbb')
+  })
+
+  // 盯住 isSetupComplete 的 `WHERE key IN (?, ?)` + `rows.length === 2`：少了它，
+  // Task 3 写入 encKeySalt + encKeyCheck 后它会误判为已完成 → /setup 302 到
+  // /login 永久锁死。只有非管理员两行在场时必须仍为 false。
+  it('只有非管理员两行（encKeySalt + encKeyCheck）时 isSetupComplete 为 false', async () => {
+    await setMeta(env.DB, META_KEYS.encKeySalt, 'salt-aaa')
+    await setMeta(env.DB, META_KEYS.encKeyCheck, 'check-bbb')
+    expect(await isSetupComplete(env.DB)).toBe(false)
+  })
+
   it('缺管理员两行时 isSetupComplete 为 false', async () => {
     expect(await isSetupComplete(env.DB)).toBe(false)
   })
