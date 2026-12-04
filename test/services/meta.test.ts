@@ -104,11 +104,9 @@ describe('meta 表', () => {
     await applyD1Migrations(env.DB, migrations)
   })
 
-  // 一键部署约定：wrangler.toml 提交的默认资源 id 必须是合法格式且非全零占位——
-  // 全零会让 `wrangler deploy` 打到不存在的资源；按钮 provision 后会改写这些 id。
-  it('wrangler.toml 默认资源 id 非全零且格式合法', () => {
-    expect(wranglerToml).toMatch(/database_id = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"/)
-    expect(wranglerToml).toMatch(/id = "[0-9a-f]{32}"/)
-    expect(wranglerToml).not.toContain('0000000000000000000000000000000')
+  // 模板不包含部署者资源ID；本地绑定可用，远程资源由统一发布入口确认。
+  it('wrangler.toml 使用显式占位资源 id', () => {
+    expect(wranglerToml).toContain('database_id = "00000000-0000-0000-0000-000000000000"')
+    expect(wranglerToml).toContain('id = "00000000000000000000000000000000"')
   })
 })

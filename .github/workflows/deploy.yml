@@ -5,10 +5,10 @@
 # 完全离线、不需要任何 CF 凭据——故 PR 阶段就能拦住回归。
 #
 # 需要的 GitHub Secrets（Settings → Secrets and variables → Actions）：
-#   CLOUDFLARE_API_TOKEN   —— 建议最小权限：Account → D1 → Edit、Workers Scripts → Edit
+#   CLOUDFLARE_API_TOKEN   —— Account → D1 → Edit、Workers KV Storage → Edit、Workers Scripts → Edit
 #   CLOUDFLARE_ACCOUNT_ID
-# 应用 secret（TOKEN_PASSPHRASE）不进 GitHub Secrets：它由 `wrangler secret bulk`
-# 直接写进 Worker（见 README「GitHub Actions」一节），仓库与 CI 日志里都不出现。
+# 应用 secret（TOKEN_PASSPHRASE）不进 GitHub Secrets：部署者人工执行 `wrangler secret put`
+# 写入 Worker（见 README「GitHub Actions」一节），仓库与 CI 日志不保存其值。
 name: deploy
 
 on:
@@ -35,15 +35,7 @@ jobs:
 
       - run: npm ci
 
-      # 生成 Cloudflare 运行时类型（D1Database / KVNamespace / ExecutionContext…）。
-      # `src/worker-env.d.ts` 是 wrangler 生成的产物、不入库（见 .gitignore），
-      # 故 CI 必须先跑这一步——否则 typecheck 会因找不到这些全局类型而红。
-      # 同时它决定 `crypto` 的解析走 workerd 类型而非 @types/node 的 webcrypto，
-      # 缺了会让 crypto/password.ts 报 BufferSource 不兼容。
-      - name: 生成 Cloudflare 类型
-        run: npm run cf-typegen
-
-      # 类型检查含 test/ 自己的 tsconfig（见 package.json 的 typecheck 脚本）。
+      # 标准入口自动生成运行时类型，再检查src与test。
       - name: 类型检查
         run: npm run typecheck
 
@@ -66,29 +58,9 @@ jobs:
 
       - run: npm ci
 
-      # 幂等建库建 KV 并把 id 写回 wrangler.toml：首次部署时仓库里是占位全零，
-      # 不先建/不写回，迁移与部署会打到不存在的库。复用 `npm run setup` 的同一份逻辑
-      # （`--resources-only` 只建资源、不迁移不部署），避免在 YAML 里再抄一遍。
-      # 仍由 CLOUDFLARE_API_TOKEN 授权（wrangler 自动读这两个环境变量）。
-      - name: 确保 D1/KV 存在并写回 wrangler.toml
-        run: node scripts/setup.mjs --resources-only
+      # 与本地/Workers Builds共用资源确保、配置写回、DB绑定迁移及发布顺序。
+      - name: 确保资源、迁移与部署
+        run: npm run deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-
-      # D1 迁移先于部署：Worker 起来时表必须已存在（fail-closed 的启动校验之后
-      # 就是查 accounts/zones 等表，缺表会把每个请求都变成 500）。
-      # 非交互环境 wrangler 会跳过确认（仍会做备份），故不需要 -y。
-      - name: 应用 D1 迁移
-        uses: cloudflare/wrangler-action@v3
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: d1 migrations apply cf-hub --remote
-
-      - name: 部署 Worker
-        uses: cloudflare/wrangler-action@v3
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: deploy

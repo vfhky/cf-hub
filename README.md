@@ -117,71 +117,58 @@ Zone 页最多50条资源；Workers SinglePage 用 JSON 集合语句保持 batch
 
 ## 快速开始
 
-**一键按钮**，全程不碰命令行、不手工建库建 KV：
-
-1. **点按钮**：点下方「部署方式 → 一键按钮」。
-2. **填一页配置**：Cloudflare 的部署配置页会预填仓库名、Worker 名、D1/KV 资源名（都可直接用默认值），
-   并让你填 secret `TOKEN_PASSPHRASE`（**至少 32 字符**，可 `openssl rand -base64 32` 生成）。
-3. **Save and Deploy**：Cloudflare 自动建 D1 / KV、把真实 id 写回配置、跑 D1 迁移、部署 Worker。
-4. **设用户名密码**：浏览器打开 Worker 地址，首次访问跳 `/setup` 设管理员用户名密码，之后用 `/login` 登录。
-
-命令行路径（建库 → 建 KV → 写回 id → 迁移 → 部署）作为备选，适合本地起线上，全程不碰密钥：
+推荐命令行入口（资源确保 → 写回 ID → 迁移 → 部署）：
 
 ```bash
 git clone https://github.com/vfhky/cf-hub && cd cf-hub
 npm ci
-npm run setup          # 自动建 D1/KV、写回 wrangler.toml、跑迁移、部署；最后提示你输口令（≥32 字符）
+npm test
+npm run typecheck
+npm run setup
 ```
 
-`npm run setup` 跑完会提示你用 `npx wrangler secret put TOKEN_PASSPHRASE` 亲自设口令（脚本绝不自动写）。
-Workers Builds / GitHub Actions 两条路径见「部署方式」。
+`npm run setup` 与 `npm run deploy` 共用 `scripts/setup.mjs` 的同一发布步骤。
+需由部署者提供 Cloudflare 登录或部署凭据，并具备 D1、KV、Workers Scripts 的相应 Edit 权限。
+脚本只提示人工执行 `npm exec -- wrangler secret put TOKEN_PASSPHRASE` 设置唯一应用 secret（至少32字符），不读取或自动写入口令。
+缺 secret 时应用返回503；在可靠访问隔离下完成 `/setup`，再公开访问，不能依赖“及时打开初始化页”。
 
 ## 部署方式
 
-**一键按钮是唯一不需要预先建资源的路径**；Workers Builds 与 GitHub Actions 作为备选，都要求资源先存在。
-`wrangler.toml` 提交进仓库且保持有效，三条路径都读它。无论哪条，应用 secret 都只有 `TOKEN_PASSPHRASE`
-这一个（**至少 32 字符**），且**只在你手里**（不进仓库、不进 CI 日志）。
+`wrangler.toml` 的 `DB` 与 `RATE_LIMIT` 保留显式占位 ID；真实 ID 不提交公共仓库。
+标准 TOML 解析器按目标 binding 读取配置，数据库名称来自 `database_name`，不是硬编码项目名。
+有效且仍存在的 ID 优先复用，不无条件 create；缺失时只认领精确名称候选或创建资源。
+KV 仅接受 `RATE_LIMIT` 或 `<wrangler.name>-RATE_LIMIT`，不认领任意 `*-RATE_LIMIT`；多个候选歧义时停止，不猜测。
+写回只改目标 ID 并保留其它块、注释与格式；合法 TOML 若无法唯一定位行式 ID，则拒绝写回并提示手动配置。
 
-### 一键按钮（推荐）
+迁移按 `DB` 绑定执行，然后部署；若其它数据库名称恰好为 `DB`，会在资源操作前拒绝，避免 Wrangler 顺序匹配到错误数据库。`--resources-only` 只确保资源与写配置，不迁移或部署。
+CLI 错误只输出固定步骤错误，不回显原始 stderr、JSON、凭据或错误链；成功也不原样打印 CLI 输出。
+部署完成后请在 Cloudflare 控制台查看地址及诊断，脚本不承诺自动配置访问隔离。
 
-点下面按钮，在配置页填好口令即可，其余全自动：
+### 部署按钮（未验收）
 
 [![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https%3A%2F%2Fgithub.com%2Fvfhky%2Fcf-hub)
 
-按钮会读 `wrangler.toml` 的 binding 声明自动 provision D1 / KV 并写回真实 id，
-再跑 `package.json` 的 `deploy` 脚本。该脚本**自己也会幂等建资源**
-（`node scripts/setup.mjs --resources-only`），所以即便按钮的 provision 漏建了某个库，
-构建仍会把库建出来、把配置里的死 id 改写成真实 id，然后迁移、部署。
-部署完成后直接访问 Worker 地址，首次会跳 `/setup`。
-
-> **仓库名已被占用？** 按钮会把源仓库克隆到**你自己的** GitHub 账号。若你账号里已有同名仓库
-> （本仓库 owner，或 fork 过本仓库的人），配置页会提示「已存在具有该名称的存储库」——
-> 把 Repository name 改一个（如 `cf-hub-app`）即可，其余栏位保持默认。Worker 名与
-> `wrangler.toml` 里的 `name` 不一致无妨，Workers Builds 会自动覆盖。
+按钮和 Workers Builds 的自动 provision、ID 写回、名称覆盖与权限授权流程尚未线上验证，
+不保证“填一页配置即全自动”。如使用按钮，应核对构建是否执行统一 `npm run deploy`，并确认资源权限与应用 secret。
 
 ### Workers Builds
 
 Cloudflare Dashboard → Workers & Pages → 你的 Worker → Settings → Build → 连接 Git 仓库。
-
-Build command 留空；Deploy command 用 `npm run deploy`（含迁移），或
-`npm test && npm run typecheck && npm run deploy` 把测试设成门禁。
-secret 在 Settings → Variables and Secrets → Add → Secret 加 `TOKEN_PASSPHRASE`（至少 32 字符）。
-
-**注意：Workers Builds 不会自动建资源**——它的 bindings 直接取自仓库里的 `wrangler.toml`。
-首次用这条路径，必须先在 Dashboard 的 Settings → Bindings 里绑好 D1 与 KV（或本地 `npm run setup` 建好并写回 id），
-否则构建会报 `KV namespace ... not found [code: 10041]`。想省掉这一步就用上面的按钮。
+推荐把 `npm test && npm run typecheck` 作为构建门禁，Deploy command 使用 `npm run deploy`。
+该发布入口自身包含资源确保、写配置、迁移与部署；能否创建资源取决于构建凭据，不依赖未经验证的外部自动 provision。
+在 Settings → Variables and Secrets 配置 `TOKEN_PASSPHRASE`；初始化前另行做好可靠访问隔离。
 
 ### GitHub Actions
 
-`.github/workflows/deploy.yml` 的顺序是 `npm test` → `npm run typecheck` →
-建 D1/KV（幂等）→ `wrangler d1 migrations apply` → `wrangler deploy`，红灯即拦住发布。
+`.github/workflows/deploy.yml` 先运行 `npm run typecheck` 与 `npm test`，全部通过才在 main push 调用 `npm run deploy`。
+CI 不另抄资源创建、数据库名或迁移步骤。
 
-需要在仓库 Settings → Secrets and variables → Actions 配两个 secret：
+需要在仓库 Settings → Secrets and variables → Actions 配置：
 
-- `CLOUDFLARE_API_TOKEN`：最小权限（Account → D1 → Edit、Workers Scripts → Edit）
+- `CLOUDFLARE_API_TOKEN`：Account → D1 → Edit、Workers KV Storage → Edit、Workers Scripts → Edit
 - `CLOUDFLARE_ACCOUNT_ID`
 
-应用 secret（`TOKEN_PASSPHRASE`）不进 GitHub Secrets，用 `wrangler secret bulk` 直接写进 Worker。
+应用 secret `TOKEN_PASSPHRASE` 不进仓库或 GitHub Secrets，由部署者通过 `wrangler secret put` 人工写入 Worker。
 
 ## 配置
 
@@ -210,8 +197,6 @@ secret 在 Settings → Variables and Secrets → Add → Secret 加 `TOKEN_PASS
 > 恢复加密数据必须保留原口令、盐、参数与校验值；未知历史迭代数不能猜测或靠重置盐恢复。
 > 口令长度不等于随机熵，应使用高熵口令。本地测试没有验证免费档 CPU，不能用 wall time
 > 或10k这个数值保证线上可用。
-- **登录限流**：失败历史保留24小时，封禁期间（包括已经开始校验、随后遇到封禁的并发失败）不再累计或延长截止时间；截止后再次失败继续退避，成功登录清理该 IP 的 D1 状态并尽力删除 KV 缓存。KV 只缓存封禁截止时间，不缓存“允许登录”；未命中或故障必须查 D1，缓存写失败不让登录变成500。KV 最终一致，残留的有效封禁缓存可能保守拒绝到截止时间。过期历史只由 Cron 每次最多清理100行，不在普通请求上清理。
-
 
 首次部署访问 `/setup` 创建管理员凭据（写入 `meta`），之后登录页可用。可选非密钥配置
 `SUBREQUEST_BUDGET` / `D1_QUERY_BUDGET` 与 Cron 表达式在 `wrangler.toml` 配置，预算默认值集中在 `src/config.ts`。
@@ -224,6 +209,8 @@ secret 在 Settings → Variables and Secrets → Add → Secret 加 `TOKEN_PASS
 - `meta.sessionSecret` 是认证秘密，不是普通非密钥配置。D1 读取泄露若同时暴露签名密钥与有效会话行，可能使对应会话被伪造；账号 Token 加密密钥不落 D1，不能据此宣称 D1 泄露没有认证风险。
 
 ## 安全
+
+- **登录限流**：失败历史保留24小时，封禁期间（包括已经开始校验、随后遇到封禁的并发失败）不再累计或延长截止时间；截止后再次失败继续退避，成功登录清理该 IP 的 D1 状态并尽力删除 KV 缓存。KV 只缓存封禁截止时间，不缓存“允许登录”；未命中或故障必须查 D1，缓存写失败不让登录变成500。KV 最终一致，残留的有效封禁缓存可能保守拒绝到截止时间。过期历史只由 Cron 每次最多清理100行，不在普通请求上清理。
 
 - **仓库内永不出现任何密钥、Token、账号信息。** `.dev.vars`、`.env` 已 gitignore；
   `wrangler.toml` 只提交显式占位 ID；统一发布入口生成的真实资源 ID 保留本地，不提交公共仓库。
@@ -253,10 +240,11 @@ npx wrangler d1 migrations apply cf-hub --local
 npm run dev
 
 npm test            # 全量（真 workerd + 真 D1，离线，不需要任何 CF 凭据）
-npm run typecheck   # src/ + test/
+npm run typecheck   # 自动cf-typegen，再检查src/ + test/
 ```
 
-测试完全离线：CF 出口用 `vi.stubGlobal('fetch')` 替身，D1/KV 是 Miniflare 本地绑定
+测试包含独立 Node 部署脚本用例及 workerd 用例，均不执行真实 setup/deploy。
+CF 出口用 `vi.stubGlobal('fetch')` 替身，D1/KV 是 Miniflare 本地绑定
 （`remoteBindings: false`）。`test/smoke.test.ts` 是端到端冒烟：登录 → 页面 → 手动同步
 → `sync_runs` 终态可见。
 

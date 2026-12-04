@@ -14,15 +14,14 @@ crons = ["17 * * * *"]
 [[d1_databases]]
 binding = "DB"
 database_name = "cf-hub"
-# 默认资源 id：一键部署按钮 provision 后会改写成部署者自己账号里的真实 id。
-# 直接 `wrangler deploy`（不经按钮/`npm run setup` 建资源）会因该库在你的账号里不存在而失败——
-# 这是预期：先建资源（按钮或 `npm run setup`）再部署。
-database_id = "edfdb825-4291-427b-bb92-9fd7f2bfc380"
+# 公共模板只保留显式占位；npm run setup/deploy精确解析绑定并确保真实资源后写回。
+# 生成的真实ID只保留本地私有配置，不提交公共仓库。
+database_id = "00000000-0000-0000-0000-000000000000"
 
 [[kv_namespaces]]
 binding = "RATE_LIMIT"
-# 同上：按钮 provision 后会改写；直接 deploy 会因该 KV 在你的账号里不存在而失败。
-id = "a3220fc5dbbeaeb4dafdb4f81a70db2f"
+# 同上；不依赖部署按钮自动 provision 或默认真实ID。
+id = "00000000000000000000000000000000"
 
 # 唯一的 secret（TOKEN_PASSPHRASE）不进仓库（spec §7.1）：本地放 .dev.vars（已 gitignore），
 # 线上用 `wrangler secret put TOKEN_PASSPHRASE`。示例见 .dev.vars.example。

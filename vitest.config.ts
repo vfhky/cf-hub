@@ -23,11 +23,19 @@ export default defineConfig({
   test: {
     projects: [
       {
+        test: {
+          name: 'node',
+          environment: 'node',
+          sequence: { groupOrder: 1 },
+          include: ['test/scripts/**/*.node.test.ts'],
+        },
+      },
+      {
         plugins: [cloudflareTest({ ...base, miniflare: { d1Databases: ['DB', 'MODULE_TEST_DB'] } })],
         test: {
           name: 'default',
           include: ['test/**/*.test.ts'],
-          exclude: ['test/auth/login.test.ts'],
+          exclude: ['test/auth/login.test.ts', 'test/scripts/**/*.node.test.ts'],
           globalSetup: ['./test/global-setup.ts'],
         },
       },
