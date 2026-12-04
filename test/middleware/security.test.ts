@@ -25,7 +25,6 @@ import { encryptToken } from '../../src/crypto/token'
 import { getEncKey, getSessionSecret } from '../../src/services/secrets'
 import { seedSetup, clearMeta } from '../helpers/seed'
 import { issueSession } from '../../src/auth/session'
-import { setZoneSyncRuntime } from '../../src/modules/zone/sync'
 import { securityHeaders, internalErrorResponse, logDetail, errorRedaction } from '../../src/middleware/security'
 import { normalizeOrigin, acceptableOrigins } from '../../src/middleware/csrf'
 import type { TestMigration } from '../global-setup'
@@ -69,7 +68,6 @@ beforeEach(async () => {
   await seedSetup(env.DB, { username: USERNAME, password: PASSWORD, passphrase: TOKEN_PASSPHRASE })
 
   const key = await getEncKey(env.DB, TOKEN_PASSPHRASE)
-  setZoneSyncRuntime({ db: env.DB, key })
   const a = await encryptToken(key, ROW_A, PLAINTEXT)
   FORBIDDEN_IN_BODY.push(a.cipher, a.nonce)
 
@@ -405,6 +403,9 @@ describe('Origin 校验：跨站变更请求被拒（spec §7.5）', () => {
   })
 
   it('同源 + 双提交 token 一致 → 放行（403 不能误伤正常提交）', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({
+      success: true, result: { id: 'zone_new', name: 'new.example.com', status: 'pending', paused: false },
+    })))
     const res = await post(
       '/zones',
       new URLSearchParams({ name: 'new.example.com', account: ACCT_A, confirm_token: createForm.token }),

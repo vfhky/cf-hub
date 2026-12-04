@@ -21,6 +21,7 @@ import { exec, query } from '../../src/db/client'
 import { deriveKey, generateEncKeySalt, encryptToken, DecryptError } from '../../src/crypto/token'
 import { cfRequest, CF_API_BASE, type CfRequestInit } from '../../src/integrations/cf/client'
 import { classifyError, CfError, cfErrorFromResponse, isCfFailure } from '../../src/integrations/cf/errors'
+import { Budget, BudgetError } from '../../src/services/budget'
 
 /** 账号行 id（AAD 绑定它）。 */
 const ROW_ID = 'acct-row-1'
@@ -129,15 +130,41 @@ describe('classifyError：403/9109 等错误分类（spec §8）', () => {
   })
 })
 
+describe('cfRequest：调用级预算与业务响应', () => {
+  it('共用预算耗尽后拒绝，不发第二个 CF 请求', async () => {
+    const budget = new Budget(1)
+    await cfRequest(db, key, { rowId: ROW_ID, accountId: ACCOUNT_ID }, '/zones', budget)
+    await expect(cfRequest(db, key, { rowId: ROW_ID, accountId: ACCOUNT_ID }, '/zones', budget))
+      .rejects.toBeInstanceOf(BudgetError)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(budget.remaining).toBe(0)
+  })
+
+  it.each([
+    ['业务失败', '{"success":false,"errors":[{"code":9109,"message":"private-response"}]}'],
+    ['非 JSON', '<html>private-response</html>'],
+    ['缺 result', '{"success":true}'],
+  ])('HTTP 200 仍拒绝%s，错误不携带响应体或凭据', async (_name, body) => {
+    fetchMock.mockImplementationOnce(async () => new Response(body, { status: 200 }))
+    const result = await cfRequest(db, key, { rowId: ROW_ID, accountId: ACCOUNT_ID }, '/zones', new Budget(1))
+      .then(() => null, error => error)
+    expect(result).toBeInstanceOf(CfError)
+    expect(result.message).not.toContain('private-response')
+    expect(result.message).not.toContain(PLAINTEXT)
+    expect(result.cause).toBeUndefined()
+  })
+})
+
 describe('cfRequest：解密 Token → 发请求 → 即弃（spec §7.2、A1）', () => {
   it('Authorization 用解密出来的明文 Bearer Token，路径拼在 CF API 基址后', async () => {
-    const res = await cfRequest(db, key, { rowId: ROW_ID, accountId: ACCOUNT_ID }, '/zones')
+    const res = await cfRequest(db, key, { rowId: ROW_ID, accountId: ACCOUNT_ID }, '/zones', new Budget(5))
 
     expect(res.status).toBe(200)
     const sent = lastRequest!
     expect(sent.url).toBe(`${CF_API_BASE}/zones`)
     expect(sent.headers.get('authorization')).toBe(`Bearer ${PLAINTEXT}`)
     expect(sent.headers.get('content-type')).toBe('application/json')
+    expect(sent.redirect).toBe('manual')
   })
 
   it('明文不进日志：console 无输出（本模块不打日志）', async () => {
@@ -145,7 +172,7 @@ describe('cfRequest：解密 Token → 发请求 → 即弃（spec §7.2、A1）
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
 
-    await cfRequest(db, key, { rowId: ROW_ID, accountId: ACCOUNT_ID }, '/zones')
+    await cfRequest(db, key, { rowId: ROW_ID, accountId: ACCOUNT_ID }, '/zones', new Budget(5))
 
     for (const spy of [logSpy, warnSpy, errSpy]) {
       expect(spy).not.toHaveBeenCalled()
@@ -161,7 +188,7 @@ describe('cfRequest：解密 Token → 发请求 → 即弃（spec §7.2、A1）
 
     let thrown: unknown
     try {
-      await cfRequest(db, key, { rowId: ROW_ID, accountId: ACCOUNT_ID }, '/zones')
+      await cfRequest(db, key, { rowId: ROW_ID, accountId: ACCOUNT_ID }, '/zones', new Budget(5))
     } catch (err) {
       thrown = err
     }
@@ -192,7 +219,7 @@ describe('cfRequest：解密 Token → 发请求 → 即弃（spec §7.2、A1）
       ROW_ID,
     )
 
-    await cfRequest(db, key, { rowId: ROW_ID, accountId: ACCOUNT_ID }, '/zones')
+    await cfRequest(db, key, { rowId: ROW_ID, accountId: ACCOUNT_ID }, '/zones', new Budget(5))
     expect(lastRequest!.headers.get('authorization')).toBe(`Bearer ${SECOND}`)
   })
 
@@ -205,7 +232,7 @@ describe('cfRequest：解密 Token → 发请求 → 即弃（spec §7.2、A1）
         }),
     )
 
-    const res = await cfRequest(db, key, { rowId: ROW_ID, accountId: ACCOUNT_ID }, '/zones')
+    const res = await cfRequest(db, key, { rowId: ROW_ID, accountId: ACCOUNT_ID }, '/zones', new Budget(5))
 
     expect(res.status).toBe(403)
     // 响应体原样可读（没被本模块吞掉）：调用方拿得到 CF 的错误细节用于记账。
@@ -235,7 +262,7 @@ describe('cfRequest：解密 Token → 发请求 → 即弃（spec §7.2、A1）
     const otherKey = await deriveKey('wrong passphrase', generateEncKeySalt())
 
     await expect(
-      cfRequest(db, otherKey, { rowId: ROW_ID, accountId: ACCOUNT_ID }, '/zones'),
+      cfRequest(db, otherKey, { rowId: ROW_ID, accountId: ACCOUNT_ID }, '/zones', new Budget(5)),
     ).rejects.toBeInstanceOf(DecryptError)
 
     // 一次 CF 请求都没发（不降级成"匿名请求"）。
@@ -254,7 +281,7 @@ describe('cfRequest：解密 Token → 发请求 → 即弃（spec §7.2、A1）
   it('账号行不存在：抛 CfError（非 DecryptError）、零网络请求（不静默跳过账号）', async () => {
     let thrown: unknown
     try {
-      await cfRequest(db, key, { rowId: 'missing-row', accountId: ACCOUNT_ID }, '/zones')
+      await cfRequest(db, key, { rowId: 'missing-row', accountId: ACCOUNT_ID }, '/zones', new Budget(5))
     } catch (err) {
       thrown = err
     }
@@ -270,7 +297,7 @@ describe('cfRequest：解密 Token → 发请求 → 即弃（spec §7.2、A1）
       body: JSON.stringify({ name: 'example.com' }),
       headers: { 'x-test': '1' },
     }
-    await cfRequest(db, key, { rowId: ROW_ID, accountId: ACCOUNT_ID }, '/zones', init)
+    await cfRequest(db, key, { rowId: ROW_ID, accountId: ACCOUNT_ID }, '/zones', new Budget(5), init)
 
     const sent = lastRequest!
     expect(sent.method).toBe('POST')
@@ -284,14 +311,14 @@ describe('cfRequest：解密 Token → 发请求 → 即弃（spec §7.2、A1）
       async () => new Response('{"success":false,"errors":[{"code":10000}]}', { status: 429 }),
     )
 
-    const res = await cfRequest(db, key, { rowId: ROW_ID, accountId: ACCOUNT_ID }, '/zones')
+    const res = await cfRequest(db, key, { rowId: ROW_ID, accountId: ACCOUNT_ID }, '/zones', new Budget(5))
 
     expect(isCfFailure(res)).toBe(true)
     expect((await cfErrorFromResponse(res)).kind).toBe('rate_limited')
   })
 
   it('路径带查询串原样保留', async () => {
-    await cfRequest(db, key, { rowId: ROW_ID, accountId: ACCOUNT_ID }, '/zones?per_page=50')
+    await cfRequest(db, key, { rowId: ROW_ID, accountId: ACCOUNT_ID }, '/zones?per_page=50', new Budget(5))
     const url = new URL(lastRequest!.url)
     expect(url.pathname).toBe(`${new URL(CF_API_BASE).pathname}/zones`)
     expect(url.searchParams.get('per_page')).toBe('50')

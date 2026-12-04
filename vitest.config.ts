@@ -23,7 +23,7 @@ export default defineConfig({
   test: {
     projects: [
       {
-        plugins: [cloudflareTest(base)],
+        plugins: [cloudflareTest({ ...base, miniflare: { d1Databases: ['DB', 'MODULE_TEST_DB'] } })],
         test: {
           name: 'default',
           include: ['test/**/*.test.ts'],

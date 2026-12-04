@@ -17,7 +17,7 @@ import { Hono } from 'hono'
 import { deleteCookie } from 'hono/cookie'
 import { revokeSession, SESSION_COOKIE_NAME } from './session'
 import { currentSession } from './middleware'
-import type { Env, Variables } from '../index'
+import type { Env, Variables } from '../app-types'
 
 export interface LogoutRouteOptions {
   /** D1 绑定。 */

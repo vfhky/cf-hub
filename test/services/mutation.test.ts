@@ -19,7 +19,6 @@ import { createMemoryDb, type MemoryDb } from '../helpers/memory-db'
 import { exec, query } from '../../src/db/client'
 import {
   runMutation,
-  newConfirmToken,
   compareConfirmToken,
   redact,
   type MutationRequest,
@@ -74,6 +73,7 @@ function req(overrides: Partial<MutationRequest> = {}): MutationRequest {
     db,
     confirmToken: CONFIRM_TOKEN,
     expectedConfirmToken: CONFIRM_TOKEN,
+    sessionConfirmToken: CONFIRM_TOKEN,
     jti: 'sess_1',
     account: 'acct_1',
     requestId: 'req_test_1',
@@ -110,6 +110,17 @@ beforeEach(async () => {
 })
 
 describe('二次确认 token 校验（先于任何 CF 调用）', () => {
+  it('表单与Cookie相同但不等于当前会话期望值，必须拒绝', async () => {
+    const result = await runMutation({ ...req(), confirmToken: 'attacker-chosen', expectedConfirmToken: 'attacker-chosen', sessionConfirmToken: CONFIRM_TOKEN }, applyZone)
+    expect(result.status).toBe('rejected')
+    expect(cfCall).not.toHaveBeenCalled()
+    expect(await zoneCount()).toBe(0)
+  })
+  it('缺当前会话期望值不能仅凭双提交匹配放行', async () => {
+    const result = await runMutation({ ...req(), sessionConfirmToken: undefined }, applyZone)
+    expect(result.status).toBe('rejected')
+    expect(cfCall).not.toHaveBeenCalled()
+  })
   it('二次确认 token 缺失则拒绝，不执行 CF 调用', async () => {
     const result = await runMutation(req({ confirmToken: undefined }), applyZone)
 
@@ -145,11 +156,9 @@ describe('二次确认 token 校验（先于任何 CF 调用）', () => {
   it('拒绝路径的错误消息不含 token 原文', () => {
     expect(compareConfirmToken('wrong-token', CONFIRM_TOKEN)).toBe(false)
     expect(compareConfirmToken(CONFIRM_TOKEN, CONFIRM_TOKEN)).toBe(true)
-    // newConfirmToken  unpredictable：两次不同、且不含 CONFIRM_TOKEN。
-    const a = newConfirmToken()
-    const b = newConfirmToken()
+    const a = CONFIRM_TOKEN
+    const b = 'another-confirm-test-value'
     expect(a).not.toBe(b)
-    expect(a.includes(CONFIRM_TOKEN)).toBe(false)
     expect(compareConfirmToken(a, a)).toBe(true)
     expect(compareConfirmToken(a, b)).toBe(false)
     // 空/缺失一律 false（fail-closed）。
@@ -256,7 +265,7 @@ describe('CF 成功但 D1 事务失败（spec §7.6：不反向调 CF）', () =>
     db = createMemoryDb({ failStatementAt: 2 })
     db.defineSchema()
     await runMutation(
-      req({ confirmToken: secretish.confirmToken, expectedConfirmToken: secretish.confirmToken }),
+      req({ confirmToken: secretish.confirmToken, expectedConfirmToken: secretish.confirmToken, sessionConfirmToken: secretish.confirmToken }),
       applyLeaky,
     )
 

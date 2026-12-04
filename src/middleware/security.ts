@@ -24,7 +24,7 @@
 import { createMiddleware } from 'hono/factory'
 import { redact } from '../services/mutation'
 import { errorPage } from '../views/error'
-import type { Env, Variables } from '../index'
+import type { Env, Variables } from '../app-types'
 
 /**
  * 严格 CSP（spec §7.5）。

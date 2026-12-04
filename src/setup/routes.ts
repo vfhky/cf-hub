@@ -5,7 +5,7 @@
  * POST /setup：已完成直接 302 /login（幂等，重复提交不覆盖已建凭据）；否则取 form 三字段，
  *   任一为空、两次密码不一致、或口令短于 `MIN_ADMIN_PASSWORD_LENGTH` → 200 重渲染带错误
  *   （不写库）；通过则派生口令 hash，交 `services/meta` 的 `writeSetupCredentials` 落库
- *   （三行 meta 同事务），302 /login。
+ *   （两行凭据一次创建，不覆盖已有管理员），302 /login。
  *
  * 不变量：
  * - 明文密码只在 `hashPassword` 调用期间被使用，不落盘、不进日志、不回显、不进错误链。
@@ -23,7 +23,7 @@ import { isSetupComplete, writeSetupCredentials } from '../services/meta'
 import { generateSalt, hashPassword } from '../crypto/password'
 import { MIN_ADMIN_PASSWORD_LENGTH } from '../config'
 import { setupPage } from '../views/setup'
-import type { Env, Variables } from '../index'
+import type { Env, Variables } from '../app-types'
 
 /** 校验失败提示。固定串，不含任何用户输入（空字段与两次不一致共用一条，不泄露哪一项错）。 */
 const SETUP_ERROR_BODY = '请填写用户名和密码，且两次密码需一致'
@@ -107,7 +107,7 @@ export function setupRoute(options: SetupRouteOptions): Hono<{ Bindings: Env; Va
 
     // 明文密码只在这次 hashPassword 调用期间被使用；盐每部署随机，hash 串自包含。
     const passwordHash = await hashPassword(pass, generateSalt())
-    // 凭据与会话密钥的落库收口在服务层（路由不直接写 D1）：三行 meta 同事务写入。
+    // 资格判定与凭据创建在服务层原子执行；竞争败者同样跳登录，不覆盖管理员。
     await writeSetupCredentials(db, { username: user, passwordHash })
 
     return c.redirect('/login')

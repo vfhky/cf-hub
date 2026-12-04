@@ -10,8 +10,8 @@
  * 覆盖 base64 载荷串本身。有效期 8 小时，`exp` 前 2 小时内滑动续期。
  *
  * 不变量：
- * - `ver` 单调递增：续期 `ver+1`，遇到比库里旧的载荷原样返回（不倒退）。
- * - 续期换新 `jti`：旧 `jti` 行删除 → 旧 Cookie 立即失效（精确吊销同一机制）。
+ * - `ver` 单调递增：续期 `ver+1`；旧载荷或竞争失败明确拒绝。
+ * - 续期在原行上条件迁移为新 `jti`，旧 Cookie 立即失效且最多产生一个后继。
  * - 校验三重：签名 → D1 行（`revoked=0`、`ver` 相符、未过期）→ 载荷自洽
  *   （`iat`/`exp`/`sub`/`jti`）。任一条不过一律 `null`，不抛。
  * - secret 只在 HMAC 调用期间存在；错误消息是固定串，绝不含载荷/签名/secret。
@@ -257,35 +257,37 @@ export async function revokeSession(db: D1Database, jti: string): Promise<void> 
   await exec(db, 'UPDATE sessions SET revoked = 1 WHERE jti = ?', jti)
 }
 
+export type SessionRefreshResult =
+  | { status: 'unchanged' | 'refreshed'; payload: SessionPayload }
+  | { status: 'invalid' }
+
 /**
- * 滑动续期：`exp` 前 2 小时内签发新会话（新 `jti`、`ver+1`、新 8 小时），
- * 并删除旧行——旧 Cookie 随之立即失效。
- *
- * 不在窗口内、载荷比库里旧、或会话已吊销/已过期：原样返回，不写库。
+ * 窗口内通过条件更新迁移旧行，返回唯一后继；资格失效或竞争败者明确拒绝。
+ * 不在窗口内的有效会话原样返回，保持八小时有效期及两小时续期窗口。
  */
 export async function maybeRefresh(
   db: D1Database,
   payload: SessionPayload,
   secret: string,
-): Promise<SessionPayload> {
+): Promise<SessionRefreshResult> {
+  const now = nowSeconds()
+  if (!Number.isSafeInteger(payload.exp) || !Number.isSafeInteger(payload.iat)
+    || !Number.isSafeInteger(payload.ver) || payload.ver < 1
+    || payload.exp <= now || payload.iat > now || payload.iat > payload.exp) {
+    return { status: 'invalid' }
+  }
   const rows = await query<SessionRow>(
     db,
     'SELECT jti, sub, issued_at, expires_at, revoked, ver FROM sessions WHERE jti = ?',
     payload.jti,
   )
   const row = rows[0]
-  if (row === undefined) return payload
-  if (row.revoked !== 0) return payload
-  // 重放旧载荷（比库里旧）：不倒退。
-  if (payload.ver < row.ver) return payload
-  if (payload.ver > row.ver) return payload
-  if (row.sub !== payload.sub) return payload
-
-  const now = nowSeconds()
-  if (payload.exp <= now) return payload
-  if (Date.parse(row.expires_at) <= now * 1000) return payload
-  // 还没到续期窗口：不刷新。
-  if (payload.exp - now > REFRESH_LEEWAY_SECONDS) return payload
+  if (row === undefined || row.revoked !== 0 || row.ver !== payload.ver || row.sub !== payload.sub) {
+    return { status: 'invalid' }
+  }
+  const expiresAt = Date.parse(row.expires_at)
+  if (!Number.isFinite(expiresAt) || expiresAt <= now * 1000) return { status: 'invalid' }
+  if (payload.exp - now > REFRESH_LEEWAY_SECONDS) return { status: 'unchanged', payload }
 
   const next: SessionPayload = {
     sub: payload.sub,
@@ -294,20 +296,21 @@ export async function maybeRefresh(
     jti: newJti(),
     ver: row.ver + 1,
   }
-  // 先签一次确认 secret 可用，再动 D1：签名失败就高声失败（SessionError），
-  // 此时旧行仍在、旧会话仍有效——绝不"删了旧行才发现在签名"。
+  // 签名失败先于状态迁移，避免使旧会话失效后才发现无法签出新 Cookie。
   await signSession(next, secret)
-  await exec(
-    db,
-    `INSERT INTO sessions (jti, sub, issued_at, expires_at, revoked, ver)
-     VALUES (?, ?, ?, ?, 0, ?)`,
+  const commitTime = nowSeconds()
+  const result = await db.prepare(`
+    UPDATE sessions SET jti = ?, issued_at = ?, expires_at = ?, ver = ver + 1
+    WHERE jti = ? AND sub = ? AND ver = ? AND revoked = 0 AND expires_at > ?
+      AND ? > ?
+    RETURNING jti
+  `).bind(
     next.jti,
-    next.sub,
     new Date(next.iat * 1000).toISOString(),
     new Date(next.exp * 1000).toISOString(),
-    next.ver,
-  )
-  // 旧行删除：旧 Cookie 立即失效（与吊销同一效果，且不留垃圾行）。
-  await exec(db, 'DELETE FROM sessions WHERE jti = ?', payload.jti)
-  return next
+    payload.jti, payload.sub, payload.ver,
+    new Date(commitTime * 1000).toISOString(), payload.exp, commitTime,
+  ).all<{ jti: string }>()
+  if (result.results.length !== 1) return { status: 'invalid' }
+  return { status: 'refreshed', payload: next }
 }

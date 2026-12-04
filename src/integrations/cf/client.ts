@@ -3,11 +3,11 @@
  *
  * 唯一的 CF 出口。形状刻意是"解密 → 请求 → 即弃"：
  *
- *   cfRequest(db, key, account, path, init)
+ *   cfRequest(db, key, account, path, budget, init)
  *     → 读 accounts 行拿密文 → decryptToken 得到明文
  *     → fetch(Authorization: Bearer <明文>)
  *     → finally 把明文变量置空（"即弃"）
- *     → 返回原始 Response（非 2xx 也原样返回，分类交给调用方）
+ *     → 验证 2xx 的业务 envelope 后返回 Response；非 2xx 分类交给调用方
  *
  * 不变量（A1 的落点，spec §7.2）：
  * - 明文**只在发请求那一瞬间存在**：不缓存到模块层（无 memo、无 map）、不写日志、
@@ -26,6 +26,8 @@ import { decryptToken } from '../../crypto/token'
 import { query } from '../../db/client'
 import { writeAudit } from '../../services/audit'
 import { CfError } from './errors'
+import type { Budget } from '../../services/budget'
+import { readCfResult } from './response'
 
 /** CF API 基址。 */
 export const CF_API_BASE = 'https://api.cloudflare.com/client/v4'
@@ -61,16 +63,19 @@ export type CfRequestInit = Omit<RequestInit, 'headers'> & {
  * @param key 由 `TOKEN_PASSPHRASE` 派生的 AES-256-GCM 密钥（`getEncKey`）。
  * @param account 账号定位信息。
  * @param path 以 `/` 开头的 API 路径，可带查询串（如 `/zones?per_page=50`）。
+ * @param budget 调用及其后台工作共享的 CF HTTP 请求额度。
  * @param init 透传的 fetch 选项（method / body / 额外 header）。
  * @returns 原始 `Response`；**非 2xx 也返回**，调用方用 `classifyError` 分类。
  * @throws {DecryptError} 解密失败（不降级、不跳过；已记 `token.decrypt_failed` 审计）。
- * @throws {CfError} 账号行不存在，或网络层失败（消息与 cause 链均不含明文）。
+ * @throws {CfError} 账号行不存在、网络失败或 2xx 业务响应无效；无明文或 cause。
+ * @throws {BudgetError} 额度不足，网络请求不会发出。
  */
 export async function cfRequest(
   db: D1Database,
   key: CryptoKey,
   account: CfAccountRef,
   path: string,
+  budget: Budget,
   init: CfRequestInit = {},
 ): Promise<Response> {
   // 1) 取密文。账号行不存在 = 配置/数据不一致，高声失败（不静默跳过账号）。
@@ -101,18 +106,43 @@ export async function cfRequest(
     throw err
   }
 
-  // 3) 发请求：明文只在这一行出现。
   try {
-    const headers = new Headers(init.headers)
-    headers.set('authorization', `Bearer ${plaintext}`)
-    headers.set('content-type', 'application/json')
-    return await fetch(`${CF_API_BASE}${path}`, { ...init, headers })
-  } catch {
-    // 网络层失败：抛固定串的 CfError，**不挂 cause**——底层错误可能带请求头（含明文），
-    // 挂上去就是把明文塞进错误链（A1）。
-    throw new CfError('other', null)
+    return await cfRequestWithToken(plaintext, path, budget, init)
   } finally {
     // 4) 即弃：明文变量出作用域前抹掉引用，不留给调用方、不进模块层缓存。
     plaintext = ''
+  }
+}
+
+/** 已存账号与尚未落库的 Token 共用出口和调用级额度，不缓存明文。 */
+export async function cfRequestWithToken(
+  token: string,
+  path: string,
+  budget: Budget,
+  init: CfRequestInit = {},
+): Promise<Response> {
+  budget.consume(1)
+  const headers = new Headers(init.headers)
+  headers.set('authorization', `Bearer ${token}`)
+  headers.set('content-type', 'application/json')
+  let response: Response
+  try {
+    response = await fetch(`${CF_API_BASE}${path}`, { ...init, headers, redirect: 'manual' })
+  } catch {
+    throw new CfError('other', null)
+  }
+  if (response.ok) await readCfResult(response.clone(), value => value)
+  return response
+}
+
+/** 保留可分类的 CF 失败供能力记账；解密/预算错误仍抛出，不降级。 */
+export async function cfRequestResult(
+  db: D1Database, key: CryptoKey, account: CfAccountRef, path: string, budget: Budget, init: CfRequestInit = {},
+): Promise<Response | CfError> {
+  try {
+    return await cfRequest(db, key, account, path, budget, init)
+  } catch (error) {
+    if (error instanceof CfError) return error
+    throw error
   }
 }

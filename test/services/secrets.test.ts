@@ -6,9 +6,10 @@
  * （同 test/services/meta.test.ts 的取法）。
  *
  * 核心不变量：口令错必须抛 `ConfigError`（启动期 503），不静默放行；加密密钥
- * 本身绝不落 meta（meta 只存盐与校验值这类非密钥运行时配置）。
+ * 本身绝不落 meta；会话签名密钥存 D1，属于认证秘密。
  */
-import { describe, it, expect, beforeEach, inject } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, inject, vi } from 'vitest'
+import * as tokenCrypto from '../../src/crypto/token'
 import { env, applyD1Migrations } from 'cloudflare:test'
 import { getEncKey, getSessionSecret } from '../../src/services/secrets'
 import { META_KEYS, getMeta, setMeta } from '../../src/services/meta'
@@ -18,8 +19,11 @@ import {
   generateEncKeySalt,
   makeKeyCheck,
   verifyKeyCheck,
+  encryptToken,
+  decryptToken,
 } from '../../src/crypto/token'
 import { exec, query } from '../../src/db/client'
+import { gate, interceptD1Reads } from '../helpers/d1-interleave'
 import type { TestMigration } from '../global-setup'
 
 const migrations = inject('migrations')
@@ -32,7 +36,76 @@ beforeEach(async () => {
   await exec(env.DB, 'DELETE FROM meta')
 })
 
+afterEach(() => vi.restoreAllMocks())
+
+const NEW_DEFAULT = { algorithm: 'PBKDF2-SHA256' as const, iterations: 11_000 }
+const LEGACY_PARAMS = { algorithm: 'PBKDF2-SHA256', iterations: 10_000 }
+const KDF_META_KEY = 'encKeyKdf'
+
 describe('secrets: 加密密钥（盐 + 校验值）', () => {
+  it('冷路径只进行一次真实派生，不使用随机盐挤缓存', async () => {
+    const derive = vi.spyOn(tokenCrypto, 'deriveKey')
+    const key = await getEncKey(env.DB, PASSPHRASE)
+    expect(derive).toHaveBeenCalledTimes(1)
+    expect(await getEncKey(env.DB, PASSPHRASE)).toBe(key)
+    expect(derive).toHaveBeenCalledTimes(1)
+  })
+
+  it('旧无参数库按10k兼容，即使新默认改变也能解密旧密文', async () => {
+    const salt = generateEncKeySalt()
+    const legacyKey = await deriveKey(PASSPHRASE, salt)
+    const sealed = await encryptToken(legacyKey, 'legacy-account', 'legacy-token')
+    await setMeta(env.DB, META_KEYS.encKeySalt, salt)
+    await setMeta(env.DB, META_KEYS.encKeyCheck, await makeKeyCheck(legacyKey))
+    const key = await getEncKey(env.DB, PASSPHRASE, NEW_DEFAULT)
+    expect(await decryptToken(key, 'legacy-account', sealed.cipher)).toBe('legacy-token')
+    expect(JSON.parse((await getMeta(env.DB, KDF_META_KEY))!)).toEqual(LEGACY_PARAMS)
+    expect(await getMeta(env.DB, META_KEYS.encKeySalt)).toBe(salt)
+  })
+
+  it('新部署保存参数，后续不同默认不能改变已存参数', async () => {
+    const first = await getEncKey(env.DB, PASSPHRASE, NEW_DEFAULT)
+    const sealed = await encryptToken(first, 'account', 'token')
+    expect(JSON.parse((await getMeta(env.DB, KDF_META_KEY))!)).toEqual(NEW_DEFAULT)
+    const second = await getEncKey(env.DB, PASSPHRASE)
+    expect(await decryptToken(second, 'account', sealed.cipher)).toBe('token')
+    expect(second).toBe(first)
+  })
+
+  it.each(['invalid-json', '{"algorithm":"unknown","iterations":10000}',
+    '{"algorithm":"PBKDF2-SHA256","iterations":0}'])(
+    '损坏或不支持的参数拒绝且不重置元数据：%s', async raw => {
+      await getEncKey(env.DB, PASSPHRASE)
+      await setMeta(env.DB, KDF_META_KEY, raw)
+      const before = await query(env.DB, 'SELECT key, value FROM meta ORDER BY key')
+      await expect(getEncKey(env.DB, PASSPHRASE)).rejects.toBeInstanceOf(ConfigError)
+      expect(await query(env.DB, 'SELECT key, value FROM meta ORDER BY key')).toEqual(before)
+    },
+  )
+  it('并发初次校验只允许匹配实际落库校验值的口令返回密钥', async () => {
+    await setMeta(env.DB, META_KEYS.encKeySalt, generateEncKeySalt())
+    const reached = [gate(), gate()]
+    const proceed = [gate(), gate()]
+    const wrap = (index: number) => {
+      let reads = 0
+      return interceptD1Reads(env.DB, async sql => {
+        if (!sql.includes('FROM meta')) return
+        reads++
+        if (sql.startsWith('SELECT key, value') ? reads !== 1 : reads !== 2) return
+        reached[index].open()
+        await proceed[index].promise
+      })
+    }
+    const first = getEncKey(wrap(0), PASSPHRASE)
+    const second = getEncKey(wrap(1), 'wrong-passphrase')
+      .then(() => 'returned-key', error => error)
+    await Promise.all(reached.map(item => item.promise))
+    proceed[0].open()
+    await first
+    proceed[1].open()
+    expect(await second).toBeInstanceOf(ConfigError)
+  })
+
   it('首次调用生成盐与校验值并落库', async () => {
     await getEncKey(env.DB, PASSPHRASE)
     expect(await getMeta(env.DB, META_KEYS.encKeySalt)).not.toBeNull()
@@ -48,10 +121,7 @@ describe('secrets: 加密密钥（盐 + 校验值）', () => {
     expect(await getEncKey(env.DB, PASSPHRASE)).toBe(await getEncKey(env.DB, PASSPHRASE))
   })
 
-  // 钉住成本声明：同盐同口令的重复调用走缓存命中路径，**零 PBKDF2**。
-  // 用对象同一性（toBe）作廉价代理——`deriveKey` 真正派生必产出**新** CryptoKey 对象，
-  // 故两次返回同一对象即证明第二次没有发生派生。（不另写 spy 断言"派生次数"：workerd 里
-  // `crypto.subtle.deriveKey` 无法廉价打桩，硬打会得到一个什么都证明不了的脆弱测试。）
+  // 同一已复核密钥对象用于热路径；冷路径次数由保留真实派生的 spy 单独验证。
   it('同盐同口令重复调用零派生：返回同一对象（缓存命中）', async () => {
     const first = await getEncKey(env.DB, PASSPHRASE)
     const second = await getEncKey(env.DB, PASSPHRASE)

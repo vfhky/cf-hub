@@ -8,7 +8,7 @@
  *   Path=/ + 无 Domain）。
  * - `verifySession` 三重校验：签名 → D1 行（`revoked=0` 且未过期）→ 载荷自洽
  *   （`iat`/`exp`/`sub`/`jti`/`ver`）。任一条不过一律 `null`（不抛）。
- * - `ver` 单调递增：滑动续期只加不减；`maybeRefresh` 遇到比库里旧的载荷原样返回。
+ * - `ver` 单调递增：滑动续期只加不减；旧载荷或竞争败者返回明确的 invalid。
  * - 有效期 8 小时，`exp` 前 2 小时内滑动续期；续期换新 `jti`，旧 `jti` 立即失效。
  * - 任何错误路径都不含载荷/签名/Cookie 内容（防 A1 泄露）。
  *
@@ -315,7 +315,10 @@ describe('session: 滑动续期', () => {
     }
     const staleCookie = await signForTest(payload)
 
-    const refreshed = await maybeRefresh(env.DB, payload, SECRET)
+    const result = await maybeRefresh(env.DB, payload, SECRET)
+    expect(result.status).toBe('refreshed')
+    if (result.status === 'invalid') throw new Error('有效会话续期失败')
+    const refreshed = result.payload
     expect(refreshed.exp).toBeGreaterThan(payload.exp)
     expect(refreshed.exp - refreshed.iat).toBe(SESSION_TTL_SECONDS)
     expect(refreshed.ver).toBe(payload.ver + 1)
@@ -334,7 +337,7 @@ describe('session: 滑动续期', () => {
     const payload = decodePayload(cookie) // exp 在 8 小时后
 
     const same = await maybeRefresh(env.DB, payload, SECRET)
-    expect(same).toEqual(payload)
+    expect(same).toEqual({ status: 'unchanged', payload })
 
     // 库里没有新行，原行 ver 不变。
     expect((await sessionRow(jti))!.ver).toBe(1)
@@ -358,7 +361,10 @@ describe('session: 滑动续期', () => {
       const staleCookie = await signForTest(stale)
       expect(await verifySession(env.DB, staleCookie, SECRET)).not.toBeNull()
 
-      const next = await maybeRefresh(env.DB, stale, SECRET)
+      const result = await maybeRefresh(env.DB, stale, SECRET)
+      expect(result.status).toBe('refreshed')
+      if (result.status === 'invalid') throw new Error('有效会话续期失败')
+      const next = result.payload
       expect(next.ver).toBeGreaterThan(payload.ver)
       seen.push(next.ver)
 
@@ -376,19 +382,20 @@ describe('session: 滑动续期', () => {
     expect(await verifySession(env.DB, first.cookie, SECRET)).toBeNull()
   })
 
-  it('比库里旧的载荷（ver 更小）→ 原样返回，不把 ver 退回', async () => {
+  it('重放旧会话载荷被明确拒绝，不把 ver 退回', async () => {
     const { jti } = await issueSession(env.DB, 'admin', SECRET)
     const now = Math.floor(Date.now() / 1000)
     const stale: SessionPayload = { sub: 'admin', iat: now, exp: now + 3600, jti, ver: 1 }
     const soon = new Date((now + 3600) * 1000).toISOString()
     await exec(env.DB, 'UPDATE sessions SET expires_at = ? WHERE jti = ?', soon, jti)
 
-    const refreshed = await maybeRefresh(env.DB, stale, SECRET) // ver 1 → 2
-    expect(refreshed.ver).toBe(2)
+    const result = await maybeRefresh(env.DB, stale, SECRET)
+    expect(result.status).toBe('refreshed')
+    if (result.status === 'invalid') throw new Error('有效会话续期失败')
+    expect(result.payload.ver).toBe(2)
 
-    const replay = await maybeRefresh(env.DB, stale, SECRET) // 重放同一个旧载荷
-    expect(replay).toEqual(stale)
-    expect(replay.ver).toBe(1)
+    const replay = await maybeRefresh(env.DB, stale, SECRET)
+    expect(replay).toEqual({ status: 'invalid' })
     // 库里仍是 2，没被退回。
     const rows = await query<{ ver: number }>(
       env.DB, 'SELECT ver FROM sessions WHERE sub = ? ORDER BY ver DESC LIMIT 1', 'admin',
@@ -396,13 +403,13 @@ describe('session: 滑动续期', () => {
     expect(rows[0].ver).toBe(2)
   })
 
-  it('已吊销的会话不续期（原样返回）', async () => {
+  it('已吊销的会话不续期，返回明确的 invalid', async () => {
     const { jti } = await issueSession(env.DB, 'admin', SECRET)
     const now = Math.floor(Date.now() / 1000)
     const payload: SessionPayload = { sub: 'admin', iat: now, exp: now + 3600, jti, ver: 1 }
     await revokeSession(env.DB, jti)
 
-    expect(await maybeRefresh(env.DB, payload, SECRET)).toEqual(payload)
+    expect(await maybeRefresh(env.DB, payload, SECRET)).toEqual({ status: 'invalid' })
     expect(await sessionRow(jti)).toBeDefined()
     expect((await sessionRow(jti))!.revoked).toBe(1)
   })
@@ -442,16 +449,12 @@ describe('session: 滑动续期', () => {
       expect(await verifySession(env.DB, bad, SECRET)).toBeNull()
     }
 
-    // 2) maybeRefresh 遇到坏载荷：抛错，但消息里不得含载荷/签名/secret。
+    // 畸形载荷返回固定拒绝结果，不抛出含载荷内容的底层异常。
     const broken = { ...payload, exp: 'not-a-number' } as unknown as SessionPayload
-    try {
-      await maybeRefresh(env.DB, broken, SECRET)
-      throw new Error('应当抛错')
-    } catch (err) {
-      const msg = (err as Error).message
-      for (const n of [...needles(payload), sig, secretNeedle]) {
-        expect(msg.includes(n), `错误信息不得包含 ${n}`).toBe(false)
-      }
+    const rejected = await maybeRefresh(env.DB, broken, SECRET)
+    expect(rejected).toEqual({ status: 'invalid' })
+    for (const n of [...needles(payload), sig, secretNeedle]) {
+      expect(JSON.stringify(rejected).includes(n)).toBe(false)
     }
   })
 })

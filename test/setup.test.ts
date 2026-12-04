@@ -19,7 +19,10 @@
  */
 import { describe, it, expect, beforeEach, inject } from 'vitest'
 import { SELF, env, applyD1Migrations } from 'cloudflare:test'
-import { isSetupComplete } from '../src/services/meta'
+import { isSetupComplete, META_KEYS, getMeta, setMeta } from '../src/services/meta'
+import { setupRoute } from '../src/setup/routes'
+import { verifyPassword } from '../src/crypto/password'
+import { gate, interceptD1Reads } from './helpers/d1-interleave'
 import { exec, query } from '../src/db/client'
 import { clearMeta } from './helpers/seed'
 import type { TestMigration } from './global-setup'
@@ -77,7 +80,7 @@ describe('/setup 首次运行引导', () => {
     expect(html).not.toContain('style=')
   })
 
-  it('POST /setup 写入管理员凭据后会话密钥，并跳 /login', async () => {
+  it('POST /setup 写入管理员凭据，并跳 /login', async () => {
     const res = await postSetup({ username: 'admin', password: VALID_PASSWORD, password_confirm: VALID_PASSWORD })
     expect(res.status).toBe(302)
     expect(res.headers.get('location')).toBe('/login')
@@ -179,6 +182,60 @@ describe('/setup 首次运行引导', () => {
 
     expect(await metaRows()).toEqual(before)
   })
+
+  it('并发 POST 都通过未完成检查时，后提交者不能覆盖首个成功管理员', async () => {
+    const reached = [gate(), gate()]
+    const proceed = [gate(), gate()]
+    let reads = 0
+    const db = interceptD1Reads(env.DB, async sql => {
+      if (!sql.startsWith('SELECT key FROM meta WHERE key IN')) return
+      const index = reads++
+      if (index > 1) return
+      reached[index].open()
+      await proceed[index].promise
+    })
+    const app = setupRoute({ db })
+    const submit = (username: string, password: string) => app.request('https://x/setup', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ username, password, password_confirm: password }),
+    })
+    const first = submit('first-admin', VALID_PASSWORD)
+    await reached[0].promise
+    const secondPassword = 'second-password-0123456789abcdef012345'
+    const second = submit('second-admin', secondPassword)
+    await reached[1].promise
+    proceed[0].open()
+    const firstResponse = await first
+    proceed[1].open()
+    const secondResponse = await second
+    expect(firstResponse.status).toBe(302)
+    expect(secondResponse.status).toBe(302)
+    expect(await getMeta(env.DB, META_KEYS.adminUsername)).toBe('first-admin')
+    const hash = await getMeta(env.DB, META_KEYS.adminPasswordHash)
+    expect(await verifyPassword(hash!, VALID_PASSWORD)).toBe(true)
+    expect(await verifyPassword(hash!, secondPassword)).toBe(false)
+  })
+
+  it.each([META_KEYS.adminUsername, META_KEYS.adminPasswordHash])(
+    '半初始化 %s 的 GET/POST 返回固定服务错误且不覆盖', async key => {
+      await SELF.fetch('https://x/setup')
+      await setMeta(env.DB, key, 'existing-private-credential')
+      const before = await metaRows()
+      const responses = [
+        await SELF.fetch('https://x/setup', { redirect: 'manual' }),
+        await postSetup({ username: 'replacement', password: VALID_PASSWORD, password_confirm: VALID_PASSWORD }),
+      ]
+      for (const response of responses) {
+        expect(response.status).toBe(500)
+        const body = await response.text()
+        expect(body).toContain('internal_error_500')
+        expect(body).not.toContain('existing-private-credential')
+        expect(body).not.toContain(VALID_PASSWORD)
+      }
+      expect(await metaRows()).toEqual(before)
+    },
+  )
 
   it('setup 页不回显密码', async () => {
     // 走错误重渲染路径（两次不一致 → 200 有正文），断言正文不含密码明文：

@@ -15,6 +15,51 @@ beforeEach(async () => {
 })
 
 describe('migrations', () => {
+  it('同步快照迁移只删除旧内部锁行，保留任务审计及账号密文', async () => {
+    const migration = migrations.find(item => item.name === '0005_sync_snapshots.sql')
+    expect(migration).toBeDefined()
+    await exec(env.DB, 'INSERT INTO accounts (id, name, cf_account_id, token_cipher, nonce) VALUES (?, ?, ?, ?, ?)', 'legacy', 'legacy', 'cf-legacy', 'preserved-cipher', 'preserved-nonce')
+    await exec(env.DB, 'INSERT INTO sync_runs (id, task, status, cursor) VALUES (?, ?, ?, ?)', 'lock:global', 'syncZones', 'running', null)
+    await exec(env.DB, 'INSERT INTO sync_runs (id, task, status, cursor) VALUES (?, ?, ?, ?)', 'saved-run', 'syncZones', 'partial', '2')
+    const accounts = await query(env.DB, 'SELECT * FROM accounts')
+    for (let i = 0; i < 2; i++) await env.DB.batch(migration!.queries.map(sql => env.DB.prepare(sql)))
+    expect(await query(env.DB, 'SELECT * FROM accounts')).toEqual(accounts)
+    expect(await query(env.DB, 'SELECT id, cursor FROM sync_runs WHERE id = ?', 'saved-run')).toEqual([{ id: 'saved-run', cursor: '2' }])
+    expect(await query(env.DB, 'SELECT id FROM sync_runs WHERE id = ?', 'lock:global')).toHaveLength(0)
+    expect(await query(env.DB, 'SELECT name FROM sync_locks')).toHaveLength(0)
+    expect(await query(env.DB, 'SELECT run_id FROM sync_seen')).toHaveLength(0)
+  })
+  it('资源身份迁移保留旧数据，新增字段为空；迁移入口重复调用幂等', async () => {
+    const migration = migrations.find(item => item.name === '0004_resource_identity.sql')
+    expect(migration).toBeDefined()
+    await exec(env.DB, 'ALTER TABLE zones DROP COLUMN paused')
+    await exec(env.DB, 'ALTER TABLE worker_domains DROP COLUMN domain_id')
+    await exec(env.DB, 'INSERT INTO accounts (id, name, cf_account_id, token_cipher, nonce) VALUES (?, ?, ?, ?, ?)', 'legacy', 'legacy', 'cf-legacy', 'preserved-cipher', 'preserved-nonce')
+    await exec(env.DB, 'INSERT INTO zones (account_id, zone_id, name, status) VALUES (?, ?, ?, ?)', 'legacy', 'z1', 'example.com', 'paused')
+    await exec(env.DB, 'INSERT INTO worker_domains (account_id, domain, worker_name, status) VALUES (?, ?, ?, ?)', 'legacy', 'app.example.com', 'worker', 'active')
+    const account = await query(env.DB, 'SELECT * FROM accounts')
+    await env.DB.batch(migration!.queries.map(sql => env.DB.prepare(sql)))
+    expect(await query(env.DB, 'SELECT * FROM accounts')).toEqual(account)
+    expect((await query(env.DB, 'SELECT status, paused FROM zones'))[0]).toEqual({ status: 'paused', paused: null })
+    expect((await query(env.DB, 'SELECT domain_id FROM worker_domains'))[0]?.domain_id).toBeNull()
+    await applyD1Migrations(env.DB, migrations)
+    await applyD1Migrations(env.DB, migrations)
+  })
+  it('登录限流迁移在已有基线数据上可重复应用且不改账号密文', async () => {
+    const migration = migrations.find(item => item.name === '0003_login_failures.sql')
+    expect(migration).toBeDefined()
+    await exec(env.DB, 'DROP TABLE IF EXISTS login_failures')
+    await exec(env.DB,
+      'INSERT INTO accounts (id, name, cf_account_id, token_cipher, nonce) VALUES (?, ?, ?, ?, ?)',
+      'legacy', 'legacy', 'cf-legacy', 'preserved-cipher', 'preserved-nonce')
+    const before = await query(env.DB, 'SELECT * FROM accounts WHERE id = ?', 'legacy')
+    for (let i = 0; i < 2; i++) {
+      await env.DB.batch(migration!.queries.map(sql => env.DB.prepare(sql)))
+    }
+    expect(await query(env.DB, 'SELECT * FROM accounts WHERE id = ?', 'legacy')).toEqual(before)
+    expect(await query(env.DB, 'SELECT key FROM login_failures')).toHaveLength(0)
+  })
+
   it('accounts 表可插入并查出', async () => {
     await exec(env.DB,
       `INSERT INTO accounts (id, name, cf_account_id, token_cipher, nonce, scopes_probed_at)

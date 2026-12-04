@@ -7,6 +7,11 @@ const base = {
 }
 
 describe('loadConfig', () => {
+  it('D1 预算独立默认50，可显式配置；非法值 fail-closed', () => {
+    expect((loadConfig(base) as any).D1_QUERY_BUDGET).toBe(50)
+    expect((loadConfig({ ...base, D1_QUERY_BUDGET: '12' } as any) as any).D1_QUERY_BUDGET).toBe(12)
+    for (const value of ['0', '-1', '1e3', 'bad']) expect(() => loadConfig({ ...base, D1_QUERY_BUDGET: value } as any)).toThrow(ConfigError)
+  })
   it('REQUIRED_SECRETS 恰为 [TOKEN_PASSPHRASE]', () => {
     expect(REQUIRED_SECRETS).toEqual(['TOKEN_PASSPHRASE'])
   })

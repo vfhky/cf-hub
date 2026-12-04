@@ -5,8 +5,9 @@
  *
  *   二次确认 token 校验 → 模块执行 CF 调用 → D1 事务写变更+审计 → 失效缓存 → 返回 HTML 片段
  *
- * 二次确认与审计因此在**结构上**无法被单个模块绕过——A3 承诺的是"模块无法绕过
- * 审计管线"，而不是"审计与 CF 强一致"（后者平台不允许，见下）。
+ * 业务写操作经本管线提交；模块仍持有 D1 绑定，类型并不构成防绕过的安全沙箱。
+ * 初始化、会话、限流和缓存同步遵循各自服务契约，不是用户业务变更。
+ * 审计与 CF 不具备跨系统事务一致性（见下）。
  *
  * 时序（spec §7.6）：
  * - CF 调用是外部 HTTP，**不可回滚，也不进 D1 事务**。故顺序是"模块调 CF 成功 →
@@ -16,10 +17,9 @@
  *   不幂等（删 Zone 的反向是建 Zone，CF 重新分配的 NS 不同，不是真正撤销）。
  *   这叫"CF 已应用但本地未记账"，属可接受的最终一致，不是 bug。
  *
- * 二次确认 token：`expectedConfirmToken` 由路由层在渲染表单时生成（见
- * `newConfirmToken`），随表单回传。管线做**常量时间比较**，缺失/空白/不匹配
- * 一律拒绝，**先于任何 CF 调用**。fail-closed：没配 `expectedConfirmToken`
- * 就等于没有期望值，任何提交都拒绝——绝不"没配就放行"。
+ * 会话绑定 CSRF 双提交：入口认证后派生 `sessionConfirmToken`，路由从 Cookie
+ * 提取 `expectedConfirmToken`，管线要求表单 = Cookie = 当前会话期望值。
+ * 缺失/空白/不匹配一律拒绝，先于任何 CF 调用；不是独立授权或一次性口令。
  *
  * 审计（spec §7.6）：不记 Token 明文、不记 Cookie、不记密码。第一道防线是
  * 本模块只接收动作/目标/结果这类非敏感元数据；`redact` 是**兜底而非保证**
@@ -37,6 +37,8 @@
 
 import { auditInsertStatement, writeAudit, type AuditEntry } from './audit'
 import { escapeHtml } from '../views/html'
+import { compareConfirmToken } from './confirmation'
+export { compareConfirmToken } from './confirmation'
 
 /** 管线结果状态。`rejected` = 二次确认没过；`failed` = 已记 `failed` 审计。 */
 export type MutationStatus = 'ok' | 'rejected' | 'failed'
@@ -64,8 +66,10 @@ export interface MutationRequest {
   db: D1Database
   /** 表单回传的二次确认 token；缺失/不匹配即拒绝。 */
   confirmToken: string | undefined
-  /** 本次变更期望的二次确认 token（路由层渲染表单时生成）。 */
+  /** 从 Cookie 提取的确认 token，必须等于当前会话服务端期望值。 */
   expectedConfirmToken: string | undefined
+  /** 认证后由入口生成的当前会话期望值，不得以 Cookie 自选值代替。 */
+  sessionConfirmToken: string | undefined
   /** 会话 `jti`（审计用；无会话上下文时 `null`）。 */
   jti: string | null
   /** 目标账号 id（审计用）。 */
@@ -157,23 +161,6 @@ function failedHtml(requestId: string): string {
   return `<div class="error">变更失败（请求 ID: ${escapeHtml(requestId)}）</div>`
 }
 
-/**
- * 常数时间比较两个字符串。
- *
- * 刻意不短路：长度不同也照样把较长的一份走完，最后统一返回，避免"长度不同就
- * 立刻返回"泄露长度侧信道。
- */
-function constantTimeEqualStr(a: string, b: string): boolean {
-  const ab = new TextEncoder().encode(a)
-  const bb = new TextEncoder().encode(b)
-  const max = Math.max(ab.length, bb.length)
-  let diff = ab.length ^ bb.length // 长度不同 → 非零
-  for (let i = 0; i < max; i++) {
-    diff |= (i < ab.length ? ab[i] : 0) ^ (i < bb.length ? bb[i] : 0)
-  }
-  return diff === 0
-}
-
 /** 把 CF 响应摘要并入 target（audit 表无自由文本列）。 */
 function withSummary(target: string | null, summary: string | undefined): string | null {
   if (summary === undefined || summary === '') return target
@@ -223,7 +210,8 @@ export async function runMutation(
     expected.trim() === '' ||
     typeof given !== 'string' ||
     given.trim() === '' ||
-    !constantTimeEqualStr(given, expected)
+    !compareConfirmToken(given, expected) ||
+    !compareConfirmToken(expected, req.sessionConfirmToken)
   ) {
     // 拒绝不是变更：不写审计（审计记的是"发生过变更"），直接返回。
     return { status: 'rejected', html: rejectedHtml(), requestId }
@@ -302,25 +290,4 @@ export async function runMutation(
   }
 
   return { status: 'ok', html: outcome.html, requestId, auditFailed }
-}
-
-/**
- * 生成一次性二次确认 token（路由层渲染表单时调用）。
- *
- * 96 bit 随机（12 字节 base64url），足够不可猜；`compareConfirmToken` 做常量
- * 时间比较。token 本身是一次性、短窗口（页面 Cookie 的 `maxAge`，见各模块路由）
- * 的凭据，由页面持有，不进审计、不进日志。
- */
-export function newConfirmToken(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(12))
-  let binary = ''
-  for (const b of bytes) binary += String.fromCharCode(b)
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
-}
-
-/** 常量时间比较回传的二次确认 token 与期望值。 */
-export function compareConfirmToken(given: string | undefined, expected: string | undefined): boolean {
-  if (typeof given !== 'string' || typeof expected !== 'string') return false
-  if (expected.trim() === '' || given.trim() === '') return false
-  return constantTimeEqualStr(given, expected)
 }

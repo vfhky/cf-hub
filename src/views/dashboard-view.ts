@@ -4,11 +4,8 @@
  * `/dashboard`、`/zones`、`/worker-domains` 三个入口共用**同一份**跨账号视图：
  * 两个模块的数据都经 `dashboardPage` 渲染（页面只读 D1，永不实时打 CF，spec §10）。
  *
- * 刻意不在这里合并两个模块的 GET 处理器：那会复制一遍 `setCookie` 与
- * `ZoneView`/`WorkerDomainView` 的装配逻辑。改为各模块导出一个纯装配函数
- * （`renderZonePage` / `renderWorkerDomainPage`），本文件与模块路由都调它——
- * 二次确认 token 的 Cookie 仍由各路由自己下发（`path` 不同：`/zones` 与
- * `/worker-domains`），故双提交的"期望值侧"依旧落在各自前缀下。
+ * 页面装配只接收入口认证后派生的稳定确认 token，不生成随机凭据。
+ * 各路由通过公共 confirmation 服务下发根路径 Cookie，并清理旧模块路径值。
  *
  * 不变量：
  * - 不读 env、不打 CF、不写 D1：只读模块传入的行数据。
@@ -17,13 +14,12 @@
 
 import { dashboardPage, type AccountOption, type WorkerDomainView, type ZoneView } from './dashboard'
 import type { AccountRowView } from './accounts'
-import { newConfirmToken } from '../services/mutation'
-import { capabilityNote } from '../modules/zone/shared'
-import type { AccountRow, ZoneRow } from '../modules/zone/routes'
-import type { AccountRow as WorkerAccountRow, WorkerDomainRow } from '../modules/workers-domain/routes'
+export { confirmationToken as newDashboardConfirmToken } from '../services/confirmation'
+import { capabilityNote } from '../integrations/cf/scopes'
+import type { AccountRow, ZoneRow, WorkerDomainRow } from '../services/cache-types'
 
-/** 两个模块的账号行形状相同（`accounts` 表同一份），页面装配只需一种。 */
-export type AnyAccountRow = AccountRow | WorkerAccountRow
+/** 所有资源页面共用 accounts 表的缓存行契约。 */
+export type AnyAccountRow = AccountRow
 
 export interface DashboardData {
   /** Zone 区块；省略则不渲染该面板。 */
@@ -32,7 +28,7 @@ export interface DashboardData {
   accounts: AccountOption[]
   /** 账号面板（含 CF Account ID 与权限）；缺省则不渲染该面板。 */
   accountRows?: AccountRowView[]
-  /** 建 Zone / 建自定义域表单的二次确认 token（一次性、不进审计/日志）。 */
+  /** 建 Zone / 建自定义域表单的二次确认 token（会话绑定、可复用；不进审计/日志）。 */
   confirmToken: string
   /** 提示信息（固定串）；无则不渲染。 */
   notice?: string
@@ -53,11 +49,6 @@ export function renderDashboard(data: DashboardData): string {
   })
 }
 
-/** 生成本页的二次确认 token（全页共用一个，见各模块路由的说明）。 */
-export function newDashboardConfirmToken(): string {
-  return newConfirmToken()
-}
-
 /**
  * 装配 Zone 区块（`/zones` 与 `/dashboard` 共用同一份行映射）。
  *
@@ -73,9 +64,11 @@ export function renderZonePage(
     const acct = accounts.find((a) => a.id === z.account_id)
     return {
       accountName: acct?.name ?? z.account_id,
+      accountId: z.account_id,
       zoneId: z.zone_id,
       name: z.name,
       status: z.status,
+      paused: z.paused === null ? null : z.paused === 1,
       assignedNs: z.assigned_ns,
       capabilityNote: capabilityNote(acct?.scopes ?? null, acct?.scopes_probed_at ?? null),
       confirmToken,
@@ -97,7 +90,7 @@ export function renderZonePage(
 
 /** 装配 Workers 自定义域区块（`/worker-domains` 与 `/dashboard` 共用）。 */
 export function renderWorkerDomainPage(
-  accounts: WorkerAccountRow[],
+  accounts: AccountRow[],
   domains: WorkerDomainRow[],
   confirmToken: string,
   noticeHtml?: string,
@@ -106,6 +99,7 @@ export function renderWorkerDomainPage(
     const acct = accounts.find((a) => a.id === d.account_id)
     return {
       accountName: acct?.name ?? d.account_id,
+      accountId: d.account_id,
       domain: d.domain,
       workerName: d.worker_name,
       zone: d.zone,
@@ -153,9 +147,11 @@ export function renderDashboardFromRows(rows: DashboardRows, confirmToken: strin
     const acct = rows.accounts.find((a) => a.id === z.account_id)
     return {
       accountName: acct?.name ?? z.account_id,
+      accountId: z.account_id,
       zoneId: z.zone_id,
       name: z.name,
       status: z.status,
+      paused: z.paused === null ? null : z.paused === 1,
       assignedNs: z.assigned_ns,
       capabilityNote: capabilityNote(acct?.scopes ?? null, acct?.scopes_probed_at ?? null),
       confirmToken,
@@ -165,6 +161,7 @@ export function renderDashboardFromRows(rows: DashboardRows, confirmToken: strin
     const acct = rows.accounts.find((a) => a.id === d.account_id)
     return {
       accountName: acct?.name ?? d.account_id,
+      accountId: d.account_id,
       domain: d.domain,
       workerName: d.worker_name,
       zone: d.zone,

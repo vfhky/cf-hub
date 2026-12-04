@@ -27,7 +27,7 @@ import {
   signSession,
   type SessionPayload,
 } from './session'
-import type { Env, Variables } from '../index'
+import type { Env, Variables } from '../app-types'
 
 /** 从 `Cookie` 头里取出会话 Cookie 的 `name=value` 段（无则 null）。 */
 export function readSessionCookie(cookieHeader: string | undefined): string | null {
@@ -65,12 +65,14 @@ export function authMiddleware(options: AuthMiddlewareOptions) {
     if (payload === null) return c.redirect('/login')
 
     // 命中续期窗口时 maybeRefresh 换新 jti/ver；变化则以新 Cookie 覆盖。
-    const refreshed = await maybeRefresh(db, payload, sessionSecret)
+    const result = await maybeRefresh(db, payload, sessionSecret)
+    if (result.status === 'invalid') return c.redirect('/login')
+    const refreshed = result.payload
     // 下游（审计 jti、登出吊销）用续期后的载荷：续期必换 jti，旧 jti 已失效。
     c.set('session', refreshed)
     await next()
 
-    if (refreshed.jti !== payload.jti) {
+    if (result.status === 'refreshed') {
       const signed = await signSession(refreshed, sessionSecret)
       c.res.headers.append(
         'set-cookie',

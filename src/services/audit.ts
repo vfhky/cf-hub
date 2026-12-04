@@ -17,7 +17,7 @@
  * - 失败不吞：写不进去就抛，绝不静默丢审计。
  */
 
-import { exec } from '../db/client'
+import { exec, type ReadPrepareDb, type SqlStatement } from '../db/client'
 
 /** 一条审计记录。`ts` 是 ISO-8601 UTC 字符串；可空字段用 `null`。 */
 export interface AuditEntry {
@@ -58,7 +58,9 @@ function toArgs(entry: AuditEntry): [string, string | null, string | null, strin
  * 与变更语句一起交给 `db.batch([...变更, auditInsertStatement(db, entry)])`，
  * 二者即在同一 D1 事务内写入（spec §7.6："审计写入与 D1 侧变更在同一 D1 事务内"）。
  */
-export function auditInsertStatement(db: D1Database, entry: AuditEntry): D1PreparedStatement {
+export function auditInsertStatement(db: D1Database, entry: AuditEntry): D1PreparedStatement
+export function auditInsertStatement(db: ReadPrepareDb, entry: AuditEntry): SqlStatement
+export function auditInsertStatement(db: D1Database | ReadPrepareDb, entry: AuditEntry): D1PreparedStatement | SqlStatement {
   return db.prepare(INSERT_SQL).bind(...toArgs(entry))
 }
 

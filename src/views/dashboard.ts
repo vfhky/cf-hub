@@ -18,24 +18,27 @@ import { accountsPanel, type AccountRowView } from './accounts'
 /** 模板要渲染的一行 zone（含所属账号展示名与能力提示）。 */
 export interface ZoneView {
   accountName: string
+  accountId: string
   zoneId: string
   name: string
   status: string
+  paused: boolean | null
   assignedNs: string | null
   capabilityNote: string
-  /** 该行暂停/删除表单的二次确认 token（一次性、短窗口）。 */
+  /** 该行暂停/删除表单的二次确认 token（会话绑定、可复用）。 */
   confirmToken: string
 }
 
 /** 模板要渲染的一行 Workers 自定义域（含所属账号展示名与能力提示）。 */
 export interface WorkerDomainView {
   accountName: string
+  accountId: string
   domain: string
   workerName: string
   zone: string | null
   status: string
   capabilityNote: string
-  /** 该行删除表单的二次确认 token（一次性、短窗口）。 */
+  /** 该行删除表单的二次确认 token（会话绑定、可复用）。 */
   confirmToken: string
 }
 
@@ -53,7 +56,7 @@ export interface DashboardOptions {
   accounts: AccountOption[]
   /** 账号面板（含 CF Account ID 与权限）；缺省则不渲染该面板。 */
   accountRows?: AccountRowView[]
-  /** 建 zone 表单的二次确认 token（一次性、短窗口；不进审计/日志）。 */
+  /** 建 zone 表单的二次确认 token（会话绑定、可复用；不进审计/日志）。 */
   confirmToken: string
   /** 提示信息（固定串，如"已排队"）；无则不渲染。 */
   notice?: string
@@ -83,16 +86,18 @@ function zoneRow(zone: ZoneView): string {
   return `<tr>
 <td>${escapeHtml(zone.accountName)}</td>
 <td>${escapeHtml(zone.name)}</td>
-<td>${statusBadge(zone.status)}</td>
+<td>${statusBadge(zone.status)}${zone.paused === true || zone.status === 'paused' ? ' · paused' : zone.paused === false ? ' · unpaused' : ' · 暂停状态未知'}</td>
 <td>${escapeHtml(ns)}</td>
 <td class="muted">${escapeHtml(zone.capabilityNote)}</td>
 <td>
 <div class="cell-actions">
 <form method="post" action="/zones/${encodeURIComponent(zone.zoneId)}/pause">
+<input type="hidden" name="account" value="${escapeHtml(zone.accountId)}">
 <input type="hidden" name="confirm_token" value="${escapeHtml(zone.confirmToken)}">
 <button class="btn btn-sm" type="submit">暂停</button>
 </form>
 <form method="post" action="/zones/${encodeURIComponent(zone.zoneId)}/delete">
+<input type="hidden" name="account" value="${escapeHtml(zone.accountId)}">
 <input type="hidden" name="confirm_token" value="${escapeHtml(zone.confirmToken)}">
 <button class="btn btn-sm btn-danger" type="submit">删除</button>
 </form>
@@ -113,6 +118,7 @@ function workerDomainRow(domain: WorkerDomainView): string {
 <td>
 <div class="cell-actions">
 <form method="post" action="/worker-domains/${encodeURIComponent(domain.domain)}/delete">
+<input type="hidden" name="account" value="${escapeHtml(domain.accountId)}">
 <input type="hidden" name="confirm_token" value="${escapeHtml(domain.confirmToken)}">
 <button class="btn btn-sm btn-danger" type="submit">删除</button>
 </form>

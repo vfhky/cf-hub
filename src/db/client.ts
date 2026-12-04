@@ -1,27 +1,48 @@
-/**
- * D1 薄封装（spec §6：裸 prepared statement，不引 ORM）。
- *
- * 只暴露两个原语：
- *   - `query<T>` 跑 SELECT 并返回结果行数组；
- *   - `exec` 跑写操作（INSERT/UPDATE/DELETE/DDL），丢弃结果。
- *
- * 参数一律走 `?` 占位符绑定，绝不字符串拼接 SQL——调用方拼 SQL 会把不可信
- * 输入（Zone 名、域名等）变成注入点。
- *
- * **测试接缝不在这里**：服务层测试用的内存 D1（约 170 行的假 SQL 引擎）在
- * `test/helpers/memory-db.ts`。它只有测试用得到，放在 `src/` 会被打进 Worker 包
- * （Task 15 移出）。
- */
+/** D1 查询/执行原语，以及供模块构造待提交 SQL 描述的窄能力适配。 */
 
 /** 绑定参数类型：D1 只接受可存储的标量。 */
 export type SqlValue = string | number | null
 
+/** 不持有D1句柄或执行方法的待提交语句。 */
+export interface SqlStatement {
+  readonly kind: 'sql-statement'
+  readonly sql: string
+  readonly bindings: readonly SqlValue[]
+  bind(...args: SqlValue[]): SqlStatement
+}
+export interface ReadPrepareDb {
+  read<T = Record<string, unknown>>(sql: string, ...args: SqlValue[]): Promise<T[]>
+  prepare(sql: string): SqlStatement
+}
+
+function statement(sql: string, args: SqlValue[] = []): SqlStatement {
+  return Object.freeze({ kind: 'sql-statement' as const, sql, bindings: Object.freeze(args), bind: (...values: SqlValue[]) => statement(sql, values) })
+}
+
+/** 仅允许单条SELECT；写语句只构造描述，实际执行由提交服务负责。 */
+export function createReadPrepareDb(db: D1Database): ReadPrepareDb {
+  return Object.freeze({
+    read: async <T>(sql: string, ...args: SqlValue[]): Promise<T[]> => {
+      if (!/^\s*SELECT\b/i.test(sql) || sql.includes(';')) throw new Error('只读查询不允许此语句')
+      return query<T>(db, sql, ...args)
+    },
+    prepare: (sql: string) => statement(sql),
+  })
+}
+
+/** 仅提交服务把描述转换成真实D1语句；原生语句保留核心服务兼容性。 */
+export function compileStatement(db: D1Database, value: SqlStatement | D1PreparedStatement): D1PreparedStatement {
+  if ('kind' in value && value.kind === 'sql-statement') return db.prepare(value.sql).bind(...value.bindings)
+  return value as D1PreparedStatement
+}
+
 /** 跑查询，返回结果行。 */
 export async function query<T = Record<string, unknown>>(
-  db: D1Database,
+  db: D1Database | ReadPrepareDb,
   sql: string,
   ...args: SqlValue[]
 ): Promise<T[]> {
+  if ('read' in db) return db.read<T>(sql, ...args)
   const stmt = args.length > 0 ? db.prepare(sql).bind(...args) : db.prepare(sql)
   const result = await stmt.all<T>()
   return result.results

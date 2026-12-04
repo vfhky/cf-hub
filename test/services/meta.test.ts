@@ -7,8 +7,10 @@
  */
 import { describe, it, expect, beforeEach, inject } from 'vitest'
 import { env, applyD1Migrations } from 'cloudflare:test'
-import { META_KEYS, getMeta, setMeta, isSetupComplete } from '../../src/services/meta'
-import { exec } from '../../src/db/client'
+import { META_KEYS, getMeta, setMeta, isSetupComplete, writeSetupCredentials } from '../../src/services/meta'
+import { getSessionSecret } from '../../src/services/secrets'
+import { ConfigError } from '../../src/config'
+import { exec, query } from '../../src/db/client'
 import type { TestMigration } from '../global-setup'
 
 const migrations = inject('migrations')
@@ -66,14 +68,34 @@ describe('meta 表', () => {
     expect(await isSetupComplete(env.DB)).toBe(true)
   })
 
-  it('只有用户名没有 hash 时仍为 false（半写入自愈）', async () => {
-    await setMeta(env.DB, META_KEYS.adminUsername, 'admin')
+  it.each([META_KEYS.adminUsername, META_KEYS.adminPasswordHash])(
+    '仅有 %s 的半初始化拒绝自动覆盖', async key => {
+      await setMeta(env.DB, key, 'existing-credential')
+      const before = await query(env.DB, 'SELECT key, value FROM meta ORDER BY key')
+      await expect(isSetupComplete(env.DB)).rejects.toThrow(ConfigError)
+      await expect(writeSetupCredentials(env.DB, { username: 'replacement', passwordHash: 'new-hash' }))
+        .rejects.toThrow('管理员凭据不完整')
+      expect(await query(env.DB, 'SELECT key, value FROM meta ORDER BY key')).toEqual(before)
+    },
+  )
+
+  it('两个提交均读到未完成后，败者不能覆盖成功者的凭据', async () => {
     expect(await isSetupComplete(env.DB)).toBe(false)
+    expect(await isSetupComplete(env.DB)).toBe(false)
+    const first = { username: 'first-admin', passwordHash: 'first-hash' }
+    const second = { username: 'second-admin', passwordHash: 'second-hash' }
+    const result = await writeSetupCredentials(env.DB, first)
+    const losingResult = await writeSetupCredentials(env.DB, second)
+    expect(await getMeta(env.DB, META_KEYS.adminUsername)).toBe('first-admin')
+    expect(await getMeta(env.DB, META_KEYS.adminPasswordHash)).toBe('first-hash')
+    expect(result).toBe('created')
+    expect(losingResult).toBe('already_complete')
   })
 
-  it('只有 hash 没有用户名时仍为 false（半写入自愈）', async () => {
-    await setMeta(env.DB, META_KEYS.adminPasswordHash, 'pbkdf2-sha256$1$c2FsdA==$ZGs=')
-    expect(await isSetupComplete(env.DB)).toBe(false)
+  it('初始化不轮换启动期已生成的会话密钥', async () => {
+    const before = await getSessionSecret(env.DB)
+    await writeSetupCredentials(env.DB, { username: 'admin', passwordHash: 'hash' })
+    expect(await getMeta(env.DB, META_KEYS.sessionSecret)).toBe(before)
   })
 
   // 迁移幂等：重复 apply 不抛、无副作用（全新部署与重跑都安全）。

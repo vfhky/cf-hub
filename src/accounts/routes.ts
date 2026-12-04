@@ -11,12 +11,11 @@
  */
 
 import { Hono, type Context } from 'hono'
-import type { Env, Variables } from '../index'
-import { readConfirmCookie, CONFIRM_COOKIE_NAME } from '../middleware/csrf'
-import { setCookie } from 'hono/cookie'
-import { newConfirmToken } from '../services/mutation'
-import { CONFIRM_COOKIE_MAX_AGE_SECONDS } from '../modules/zone/routes'
-import { verifyToken } from '../integrations/cf/verify'
+import type { Env, Variables } from '../app-types'
+import { readConfirmCookie, setConfirmationCookies } from '../services/confirmation'
+import { verifyToken, TokenVerifyError } from '../integrations/cf/verify'
+import type { Budget } from '../services/budget'
+import { CF_SCOPES } from '../integrations/cf/scopes'
 import {
   deleteAccountStatement,
   insertAccountStatement,
@@ -32,19 +31,20 @@ export interface AccountsRouteOptions {
   db: D1Database
   /** 账号 Token 的 AES 密钥（`getEncKey` 派生；密钥句柄不进本模块）。 */
   tokenEncKey: CryptoKey
+  budget: Budget
 }
 
 /** 建账号失败的固定文案（不含用户输入、不含 Token）。 */
 const ERR_REQUIRED = '请填写账号名、CF Account ID 与 Token'
-const ERR_VERIFY = 'Token 校验未通过，请确认 Token 有效且具备 Zone:Read 权限'
+const ERR_VERIFY = `Token 校验未通过，请确认 Token 有效且具备 ${CF_SCOPES.zone.read.join('、')} 权限`
 const ERR_SEAL = 'Token 加密失败，未写入任何数据'
-/** 二次确认没过：多半是 Secure Cookie 没存下（例如先前用 http 访问过）。 */
+/** 确认凭据缺失或与当前会话不匹配时，提示刷新恢复。 */
 const ERR_CONFIRM = '需要二次确认，请刷新页面后重试'
 /** 事务内写入失败。 */
 const ERR_WRITE = '写入失败，请重试'
 
 export function accountsRoutes(options: AccountsRouteOptions): Hono<{ Bindings: Env; Variables: Variables }> {
-  const { db, tokenEncKey } = options
+  const { db, tokenEncKey, budget } = options
   const app = new Hono<{ Bindings: Env; Variables: Variables }>()
 
   // 列表在 dashboard 的账号面板里，这里只做重定向，避免两处重复渲染。
@@ -67,17 +67,11 @@ export function accountsRoutes(options: AccountsRouteOptions): Hono<{ Bindings: 
       cfAccountId: r.cfAccountId,
       scopes: r.scopes,
     }))
-    // 错误页也要能继续提交：生成新的二次确认 token 并下发配套 Cookie，
-    // 否则用户在错误页上再点一次「添加账号」又会撞上「需要二次确认」。
-    const confirmToken = newConfirmToken()
-    setCookie(c, CONFIRM_COOKIE_NAME, confirmToken, {
-      httpOnly: true,
-      secure: true,
-      sameSite: 'Strict',
-      path: '/',
-      maxAge: CONFIRM_COOKIE_MAX_AGE_SECONDS,
-    })
-    return c.html(accountsPage(accounts, error, confirmToken), 200)
+    // 错误页复用当前会话的稳定凭据并刷新根 Cookie，允许修正字段后继续提交。
+    const confirmToken = c.get('confirmationToken')
+    const response = c.html(accountsPage(accounts, error, confirmToken), 200)
+    setConfirmationCookies(response.headers, confirmToken)
+    return response
   }
 
   app.post('/', async (c) => {
@@ -86,27 +80,13 @@ export function accountsRoutes(options: AccountsRouteOptions): Hono<{ Bindings: 
     const cfAccountId = String(form?.get('cf_account_id') ?? '').trim()
     const token = String(form?.get('token') ?? '')
     const confirmToken = form?.get('confirm_token')
-    const expected = readConfirmCookie(c)
+    const expected = readConfirmCookie(c, c.get('confirmationToken'))
 
     if (name === '' || cfAccountId === '' || token === '') {
       return renderError(c, ERR_REQUIRED)
     }
 
-    // 先校验再落库：校验不过绝不写入（fail-closed）。明文只在本调用期间存在。
-    const verified = await verifyToken(token)
-    if (!verified.ok) {
-      return renderError(c, ERR_VERIFY)
-    }
-
-    // 行 id 同时是解密 AAD；先有 id 才能加密。
-    const rowId = crypto.randomUUID()
-    let sealed: { cipher: string; nonce: string }
-    try {
-      sealed = await sealToken(tokenEncKey, rowId, token)
-    } catch {
-      // 加密失败：不写库、不回显任何细节。
-      return renderError(c, ERR_SEAL)
-    }
+    let failureMessage = ERR_WRITE
 
     // **必须区分管线结果**：原先无论成功与否都 302 回 /dashboard，
     // 于是「二次确认没过」「写入失败」全变成静默——用户看到页面跳回去、
@@ -116,16 +96,32 @@ export function accountsRoutes(options: AccountsRouteOptions): Hono<{ Bindings: 
         db,
         confirmToken: typeof confirmToken === 'string' ? confirmToken : undefined,
         expectedConfirmToken: expected,
+        sessionConfirmToken: c.get('confirmationToken'),
         jti: c.get('session')?.jti ?? null,
         account: cfAccountId,
       },
-      (ctx, _req) => createOutcome(ctx.db, rowId, name, cfAccountId, sealed),
+      async (ctx) => {
+        const verified = await verifyToken(token, cfAccountId, budget)
+        if (!verified.ok) {
+          failureMessage = ERR_VERIFY
+          throw new TokenVerifyError()
+        }
+        const rowId = crypto.randomUUID()
+        let sealed: { cipher: string; nonce: string }
+        try {
+          sealed = await sealToken(tokenEncKey, rowId, token)
+        } catch {
+          failureMessage = ERR_SEAL
+          throw new Error(ERR_SEAL)
+        }
+        return createOutcome(ctx.db, rowId, name, cfAccountId, sealed)
+      },
     )
     if (result.status === 'rejected') {
       return renderError(c, ERR_CONFIRM)
     }
     if (result.status === 'failed') {
-      return renderError(c, ERR_WRITE)
+      return renderError(c, failureMessage)
     }
     return c.redirect('/dashboard')
   })
@@ -139,7 +135,8 @@ export function accountsRoutes(options: AccountsRouteOptions): Hono<{ Bindings: 
       {
         db,
         confirmToken: typeof confirmToken === 'string' ? confirmToken : undefined,
-        expectedConfirmToken: readConfirmCookie(c),
+        expectedConfirmToken: readConfirmCookie(c, c.get('confirmationToken')),
+        sessionConfirmToken: c.get('confirmationToken'),
         jti: c.get('session')?.jti ?? null,
         account: id,
       },

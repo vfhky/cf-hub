@@ -12,12 +12,22 @@
 /** GCM 推荐 nonce 长度：96-bit = 12 字节。 */
 const NONCE_BYTES = 12
 
-/**
- * PBKDF2 迭代次数（口令 → AES 密钥）。10k 是为了塞进 Cloudflare 免费档单次请求 10ms
- * CPU 预算（迭代数再高会超时）。前提是加密口令 ≥32 字符，抗暴破靠口令熵而非迭代数。
- * 导出而非写死：免费档 CPU 吃紧时需一处可调，不各处分叉。
- */
+/** 新部署的缺省迭代数。既有部署使用 meta 中持久化的参数。 */
 export const KEY_DERIVATION_ITERATIONS = 10_000
+
+export interface TokenKdfParams {
+  algorithm: 'PBKDF2-SHA256'
+  iterations: number
+}
+
+export const DEFAULT_TOKEN_KDF_PARAMS: Readonly<TokenKdfParams> = {
+  algorithm: 'PBKDF2-SHA256', iterations: KEY_DERIVATION_ITERATIONS,
+}
+
+/** 当前基线未持久化参数时采用的兼容值，不随新部署默认值变化。 */
+export const LEGACY_TOKEN_KDF_PARAMS: Readonly<TokenKdfParams> = {
+  algorithm: 'PBKDF2-SHA256', iterations: 10_000,
+}
 
 /** 加密密钥盐字节数。16 字节 = 128 bit，足够。 */
 export const ENC_KEY_SALT_BYTES = 16
@@ -30,12 +40,6 @@ const ENC_KEY_BYTES = 32
  * 解密成功即证明口令正确——无需另存校验串，也不暴露口令本身。
  */
 const KEY_CHECK_PLAINTEXT = 'cf-hub key check v1'
-
-/**
- * 派生密钥缓存：只缓存一个 (缓存键, 密钥)。缓存键是盐而非口令——口令明文绝不进模块层
- * （不变量）。换盐即 miss，重新派生。
- */
-let cache: { cacheKey: string; key: CryptoKey } | null = null
 
 /** 解密失败统一抛这个错。消息是固定串，绝不含明文/密文/密钥（防 A1 泄露）。 */
 export class DecryptError extends Error {
@@ -63,15 +67,12 @@ export function generateEncKeySalt(): string {
   return toBase64(crypto.getRandomValues(new Uint8Array(ENC_KEY_SALT_BYTES)))
 }
 
-/**
- * 用口令 + 盐派生 AES-256-GCM 密钥（PBKDF2-SHA256，`KEY_DERIVATION_ITERATIONS` 迭代）。
- *
- * 命中缓存直接返回**同一个** `CryptoKey` 对象；缓存键是盐——换盐即 miss、重新派生。
- * 口令明文只在本函数入参期间存在，绝不缓存、不落盘、不进日志/错误链。
- */
-export async function deriveKey(passphrase: string, saltB64: string): Promise<CryptoKey> {
-  if (cache !== null && cache.cacheKey === saltB64) return cache.key
-
+/** 用显式参数派生密钥，不缓存口令或密钥；缓存由运行时密钥服务管理。 */
+export async function deriveKey(
+  passphrase: string,
+  saltB64: string,
+  params: TokenKdfParams = DEFAULT_TOKEN_KDF_PARAMS,
+): Promise<CryptoKey> {
   const keyMaterial = await crypto.subtle.importKey(
     'raw',
     new TextEncoder().encode(passphrase),
@@ -84,14 +85,13 @@ export async function deriveKey(passphrase: string, saltB64: string): Promise<Cr
       name: 'PBKDF2',
       hash: 'SHA-256',
       salt: fromBase64(saltB64),
-      iterations: KEY_DERIVATION_ITERATIONS,
+      iterations: params.iterations,
     },
     keyMaterial,
     { name: 'AES-GCM', length: ENC_KEY_BYTES * 8 },
     false,
     ['encrypt', 'decrypt'],
   )
-  cache = { cacheKey: saltB64, key }
   return key
 }
 

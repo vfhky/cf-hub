@@ -18,20 +18,17 @@ export type RequiredSecret = (typeof REQUIRED_SECRETS)[number]
 
 /** subrequest 预算缺省值（免费档，spec §10）。可被 SUBREQUEST_BUDGET 覆盖。 */
 export const DEFAULT_SUBREQUEST_BUDGET = 50
+export const DEFAULT_D1_QUERY_BUDGET = 50
 
 /**
- * 口令最小长度（字符）。PBKDF2 迭代数为 10k（塞进免费档 CPU 预算），抗暴破靠口令熵而非
- * 迭代数，故强制 ≥32 字符；短口令视为配置错误（fail-closed），绝不放行。
+ * 口令最小长度（字符）。当前 PBKDF2 缺省10k；长度下限不是随机熵或 CPU 可用性的证明。
  */
 export const MIN_PASSPHRASE_LENGTH = 32
 
 /**
  * 管理员登录口令最小长度（字符）。
  *
- * 与 `MIN_PASSPHRASE_LENGTH` 同源的"靠熵不靠迭代数"约束：PBKDF2 迭代数为 10k（塞进免费档
- * CPU 预算），抗暴破改由输入熵承担——10k 仅对高熵口令安全。管理员口令是整套系统里唯一未鉴权
- * 互联网访客能直接猛敲 `/login` 的凭据（仅靠熵 + IP 限流兜底），故此长度下限是这份安全前提的
- * 承重墙：短口令必须当配置错误拒收，绝不建库放行。
+ * 当前要求至少32字符；应使用高熵口令，不能以长度替代随机性或以限流替代口令强度。
  */
 export const MIN_ADMIN_PASSWORD_LENGTH = 32
 
@@ -40,6 +37,8 @@ export interface Config {
   TOKEN_PASSPHRASE: string
   /** 每请求可发起的 CF subrequest 上限，来自配置不来自代码（spec §10）。 */
   SUBREQUEST_BUDGET: number
+  /** 一次 fetch/scheduled 的 D1 绑定调用额度，与 CF HTTP 额度独立。 */
+  D1_QUERY_BUDGET: number
 }
 
 /** 配置错误。消息只含 secret 名，绝不含值（防 A1 泄露）。 */
@@ -59,6 +58,7 @@ export class ConfigError extends Error {
 export interface ConfigEnv {
   TOKEN_PASSPHRASE?: string
   SUBREQUEST_BUDGET?: string
+  D1_QUERY_BUDGET?: string
 }
 
 function requireSecret(env: ConfigEnv, name: RequiredSecret): string {
@@ -70,15 +70,15 @@ function requireSecret(env: ConfigEnv, name: RequiredSecret): string {
   return value
 }
 
-function parseBudget(raw: string | undefined): number {
-  if (raw === undefined || raw.trim() === '') return DEFAULT_SUBREQUEST_BUDGET
+function parseBudget(raw: string | undefined, name: string, fallback: number): number {
+  if (raw === undefined || raw.trim() === '') return fallback
   // 只接受纯十进制正整数串：'50abc'、'1e3'、'-1'、'0' 都是配置错误，不静默取 50。
   if (!/^[0-9]+$/.test(raw.trim())) {
-    throw new ConfigError('SUBREQUEST_BUDGET 必须为正整数')
+    throw new ConfigError(`${name} 必须为正整数`)
   }
   const budget = Number.parseInt(raw.trim(), 10)
   if (!Number.isSafeInteger(budget) || budget <= 0) {
-    throw new ConfigError('SUBREQUEST_BUDGET 必须为正整数')
+    throw new ConfigError(`${name} 必须为正整数`)
   }
   return budget
 }
@@ -92,7 +92,8 @@ export function loadConfig(env: ConfigEnv): Config {
   }
   const config = {
     TOKEN_PASSPHRASE: tokenPassphrase,
-    SUBREQUEST_BUDGET: parseBudget(env.SUBREQUEST_BUDGET),
+    SUBREQUEST_BUDGET: parseBudget(env.SUBREQUEST_BUDGET, 'SUBREQUEST_BUDGET', DEFAULT_SUBREQUEST_BUDGET),
+    D1_QUERY_BUDGET: parseBudget(env.D1_QUERY_BUDGET, 'D1_QUERY_BUDGET', DEFAULT_D1_QUERY_BUDGET),
   }
   return config
 }

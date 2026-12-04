@@ -1,13 +1,11 @@
 /**
  * Subrequest 预算：显式受控资源（spec §10、C1；plan Task 10）。
  *
- * C1 是平台物理限制（免费版每请求 50 个 subrequest），不是优化项。故预算不是
- * 隐式地"撞墙才知道"，而是一个**显式对象**：同步任务开头申请（`new Budget`），
- * 每发一次 CF 请求前 `consume(1)`，`exhausted` 为真即中断。
+ * 额度由调用级装配传入，CF 唯一出口在每次 HTTP 请求前扣减。
+ * 不把 CF HTTP 预算当作 D1 调用或线上运行成本的完整预算。
  *
  * 档位来自配置不来自代码：`Budget` 只接受一个正整数 `limit`，生产侧由
- * `Config.SUBREQUEST_BUDGET`（wrangler `[vars]`，默认 50）传入。这里不写死 50、
- * 不按档位分叉——付费部署把配置改成 1000 即整轮跑完，`partial` 续跑逻辑仍在。
+ * `Config.SUBREQUEST_BUDGET` 传入；额度调大不保证一轮能同步全部资源。
  *
  * fail-closed：非正整数档位（0/负数/小数/NaN/Infinity）一律抛错，绝不静默兜底成
  * 某个默认值——静默兜底会让"配置写错"伪装成"预算很小"，最难排查。
@@ -57,15 +55,15 @@ export class Budget {
   /**
    * 扣减 `n` 个额度。
    *
-   * 扣减后 remaining 夹到 0（不出现负数）：超额申请说明调用方预算算错了，但
-   * 负数没有意义，只会让后续判断变复杂。
+   * 超额申请在发请求前拒绝，剩余额度不变。
    *
-   * @throws {BudgetError} n 不是非负整数时（负数/小数/NaN 都是调用方 bug）。
+   * @throws {BudgetError} n 非法或超过剩余额度。
    */
   consume(n: number): void {
     if (!Number.isSafeInteger(n) || n < 0) {
       throw new BudgetError('consume 只接受非负整数')
     }
-    this.#remaining = Math.max(0, this.#remaining - n)
+    if (n > this.#remaining) throw new BudgetError('CF 请求预算已耗尽')
+    this.#remaining -= n
   }
 }

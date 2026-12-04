@@ -14,7 +14,7 @@
  * 核心不变量：
  * - 登录成功 302 + `__Host-` Cookie，D1 落一行会话。
  * - 用户名/密码任一错都 401，绝不签发会话、绝不泄露"用户名是否存在"。
- * - 限流按 IP、KV 计数、指数退避：连续失败到阈值即 429（先于密码校验短路）。
+ * - 限流按 IP，由 D1 原子累计，KV 只缓存封禁截止时间，退避先于密码校验。
  * - 限流计数只含 key 前缀与数字，不含用户名/CF-Connecting-IP 原文。
  * - authMiddleware：无有效会话 → 302 `/login`；有效会话放行。
  * - 错误/拒绝响应不回显密码、用户名、hash、secret、IP。
@@ -22,7 +22,8 @@
 import { describe, it, expect, beforeEach, inject } from 'vitest'
 import { SELF, env, applyD1Migrations } from 'cloudflare:test'
 import { exec, query } from '../../src/db/client'
-import { RATE_LIMIT_MAX_FAILURES, rateLimitKey } from '../../src/auth/login'
+import { RATE_LIMIT_MAX_FAILURES, rateLimitKey, loginRoute } from '../../src/auth/login'
+import { getMeta, META_KEYS } from '../../src/services/meta'
 import { seedSetup, clearMeta } from '../helpers/seed'
 import type { TestMigration } from '../global-setup'
 
@@ -46,6 +47,7 @@ const FORBIDDEN_IN_BODY = [
 beforeEach(async () => {
   await applyD1Migrations(env.DB, migrations)
   await exec(env.DB, 'DELETE FROM sessions')
+  await exec(env.DB, 'DELETE FROM login_failures')
   await exec(env.DB, 'DELETE FROM accounts')
 
   // login project 注入了 TOKEN_PASSPHRASE；播种五行 meta（管理员凭据/会话密钥/盐/校验值）。
@@ -100,6 +102,52 @@ function login(
 function credentials(username: string, password: string): URLSearchParams {
   return new URLSearchParams({ username, password })
 }
+
+describe('login: KV 故障不影响 D1 权威限流', () => {
+  async function app(kv: KVNamespace) {
+    return loginRoute({
+      db: env.DB, kv, adminUsername: USERNAME,
+      adminPasswordHash: (await getMeta(env.DB, META_KEYS.adminPasswordHash))!,
+      sessionSecret: (await getMeta(env.DB, META_KEYS.sessionSecret))!,
+      isSetupComplete: async () => true,
+    })
+  }
+  const request = (password: string) => ({
+    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', 'cf-connecting-ip': IP },
+    body: credentials(USERNAME, password),
+  })
+
+  it('快速失败不逐次写同一 KV key，封禁状态只写一次', async () => {
+    let writes = 0
+    let cached: string | null = null
+    const kv = {
+      get: async () => cached,
+      put: async (_key: string, value: string) => {
+        if (++writes > 1) throw new Error('KV write cooldown')
+        cached = value
+      },
+      delete: async () => { cached = null },
+    } as unknown as KVNamespace
+    const route = await app(kv)
+    for (let i = 0; i < 5; i++) {
+      expect((await route.request('https://x/login', request('wrong-password'))).status).toBe(401)
+    }
+    expect((await route.request('https://x/login', request(PASSWORD))).status).toBe(429)
+    expect(writes).toBe(1)
+  })
+
+  it('KV read/write/delete 均失败仍累计失败并阻断，另一个IP可成功登录', async () => {
+    const fail = async () => { throw new Error('KV unavailable') }
+    const route = await app({ get: fail, put: fail, delete: fail } as unknown as KVNamespace)
+    for (let i = 0; i < 5; i++) {
+      expect((await route.request('https://x/login', request('wrong-password'))).status).toBe(401)
+    }
+    expect((await route.request('https://x/login', request(PASSWORD))).status).toBe(429)
+    const other = request(PASSWORD)
+    other.headers['cf-connecting-ip'] = '198.51.100.22'
+    expect((await route.request('https://x/login', other)).status).toBe(302)
+  })
+})
 
 describe('login: 成功路径', () => {
   it('正确凭据登录成功：302 + __Host- Cookie + 落一行会话', async () => {

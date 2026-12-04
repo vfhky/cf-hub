@@ -10,6 +10,7 @@
  */
 
 import { escapeHtml } from './html'
+import { CF_SCOPES } from '../integrations/cf/scopes'
 
 /** 账号面板要渲染的一行（**不含密文/nonce**）。 */
 export interface AccountRowView {
@@ -48,7 +49,7 @@ ${errorBlock}
 ${confirmField}
 <button class="btn btn-accent" type="submit">添加账号</button>
 </form>
-<p class="hint">Token 只以密文落库（AES-256-GCM，密钥由口令派生、不落盘）。权限建议最小化：Zone:Read + Zone:Write + Workers Scripts:Read + Workers Scripts:Write。</p>
+<p class="hint">Token 只以密文落库（AES-256-GCM，密钥由口令派生、不落盘）。权限能力标签：${escapeHtml([...CF_SCOPES.zone.read, ...CF_SCOPES.zone.write, ...CF_SCOPES.workersDomain.read, ...CF_SCOPES.workersDomain.write].join(' + '))}；添加时只验证目标账号的 Zone 读请求，空列表不证明全部权限。</p>
 </div>`
 }
 
@@ -67,6 +68,7 @@ export function accountsPanel(
 <td>
 <div class="cell-actions">
 <form method="post" action="/accounts/${encodeURIComponent(a.id)}/delete">
+${confirmToken === undefined ? '' : `<input type="hidden" name="confirm_token" value="${escapeHtml(confirmToken)}">`}
 <button class="btn btn-sm btn-danger" type="submit">删除</button>
 </form>
 </div>

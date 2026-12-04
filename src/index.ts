@@ -11,11 +11,11 @@
  */
 
 import { Hono } from 'hono'
-import { setCookie } from 'hono/cookie'
 import { TrieRouter } from 'hono/router/trie-router'
-import { ConfigError, loadConfig, type Config, type ConfigEnv } from './config'
+import { ConfigError, loadConfig, type Config } from './config'
 import { loginRoute } from './auth/login'
 import { authMiddleware } from './auth/middleware'
+import { pruneLoginFailures } from './auth/rate-limit'
 import { logoutRoute } from './auth/logout'
 import { setupRoute, setupNamespaceGate } from './setup/routes'
 import { APP_CSS } from './views/styles'
@@ -23,83 +23,20 @@ import { accountsRoutes } from './accounts/routes'
 import { errorPage } from './views/error'
 import { getEncKey, getSessionSecret } from './services/secrets'
 import { getMeta, isSetupComplete, META_KEYS } from './services/meta'
-import type { SessionPayload } from './auth/session'
-import { Budget } from './services/budget'
-import { runSync, type SyncWork } from './sync/runner'
+import { Budget, BudgetError } from './services/budget'
+import { withD1Budget } from './services/d1-budget'
+import { runSync } from './sync/runner'
 import { query } from './db/client'
-import { registry } from './modules/registry'
-import type { ModuleManifest } from './modules/types'
-import { zoneRoutes, CONFIRM_COOKIE_MAX_AGE_SECONDS } from './modules/zone/routes'
-import { setZoneSyncRuntime } from './modules/zone/sync'
-import { workerDomainRoutes } from './modules/workers-domain/routes'
-import { setWorkerDomainSyncRuntime } from './modules/workers-domain/sync'
+import { MODULE_REGISTRY } from './modules/registry'
+import type { ModuleDefinition } from './modules/types'
+import { createModuleSyncDeps, createModuleRouteDeps } from './services/module-deps'
+import type { Env, Variables } from './app-types'
+export type { Env, Variables } from './app-types'
 import { securityHeaders, withSecurityHeaders, errorRedaction } from './middleware/security'
-import { csrfProtect, CONFIRM_COOKIE_NAME } from './middleware/csrf'
-import { newConfirmToken } from './services/mutation'
+import { csrfProtect } from './middleware/csrf'
+import { confirmationToken, setConfirmationCookies } from './services/confirmation'
 import { renderDashboardFromRows } from './views/dashboard-view'
-import type { AccountRow, ZoneRow } from './modules/zone/routes'
-import type { WorkerDomainRow } from './modules/workers-domain/routes'
-
-/** 本 Worker 的绑定。secret 名刻意不出现在这里（见 config.ts 的说明）。 */
-export interface Env extends ConfigEnv {
-  DB: D1Database
-  RATE_LIMIT: KVNamespace
-}
-
-/**
- * 本轮 Cron 要续跑的 partial 行。
- *
- * 从 `sync_runs` 扫出来，连同模块提供的完整工作项列表一起交给 `runSync`。
- */
-interface PendingSync {
-  /** 审计行 id（续跑时沿用上一轮 partial 行的 id）。 */
-  runId: string
-  /** 任务标识（对应 `sync_runs.task`）。 */
-  taskId: string
-  /** 起始游标（已处理项数）。 */
-  cursor: number
-  /** 完整工作项列表（runner 按游标迭代）。 */
-  work: SyncWork[]
-}
-
-/**
- * 扫出所有待续跑的 partial 任务，并取模块提供的完整工作项列表。
- *
- * `modules` 可注入（默认生产注册表）：测试传含夹具模块的数组，走的是**同一份**
- * 派发实现，而不是测试专用分支——这正是生产唯一的派发路径。
- */
-export async function collectPendingSync(
-  db: D1Database,
-  modules: readonly ModuleManifest[] = registry,
-): Promise<PendingSync[]> {
-  const partials = await query<{ id: string; task: string; cursor: string | null }>(
-    db,
-    "SELECT id, task, cursor FROM sync_runs WHERE status = 'partial'",
-  )
-  const pending: PendingSync[] = []
-  for (const row of partials) {
-    const raw = row.cursor ?? '0'
-    const parsed = Number.parseInt(raw, 10)
-    const cursor = Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0
-    // 按 task 找模块：模块 id 对应 `sync_runs.task`，模块声明的 sync.taskId
-    // 才是真正的任务标识。
-    const module = modules.find((m) => m.id === row.task || m.sync?.taskId === row.task)
-    // 未注册的 task（残留行/手工插入）跳过，不阻塞其它。
-    // `SyncTaskDef.work` 是必填项（类型上就没有 `run`），故只判模块是否注册：
-    // 原先"有 run 没 work 就被静默跳过"的陷阱已由类型关闭。
-    if (module?.sync === undefined) continue
-    pending.push({
-      runId: row.id,
-      taskId: row.task,
-      cursor,
-      work: await module.sync.work(),
-    })
-  }
-  return pending
-}
-
-/** 请求上下文上挂载的、已校验过的配置与会话（路由从这里取，不再碰原始 env）。 */
-export type Variables = { config: Config; session: SessionPayload }
+import type { AccountRow, ZoneRow, WorkerDomainRow } from './services/cache-types'
 
 /** fail-closed 响应：503 + 卡片页，绝不回显任何配置值、secret 名或原因。安全头照挂。 */
 function configErrorResponse(): Response {
@@ -119,64 +56,56 @@ function configErrorResponse(): Response {
 }
 
 /**
- * Cron 主体：扫 partial 行续跑。
+ * Cron 主体：优先恢复活动轮次，否则新建模块保鲜轮次；两类预算每调用共享。
  *
  * `modules` 可注入（默认生产注册表），供测试喂夹具模块走同一份派发逻辑。
  */
 export async function runScheduled(
   env: Env,
   ctx: ExecutionContext,
-  modules: readonly ModuleManifest[] = registry,
+  modules: readonly ModuleDefinition[] = MODULE_REGISTRY,
 ): Promise<void> {
   let config: Config
-  let sessionSecret: string
+  let db: D1Database
+  let d1Budget: Budget
   let tokenEncKey: CryptoKey
   try {
     config = loadConfig(env)
-    // 会话密钥与账号 Token 加密密钥在启动期取（meta 缺则生成并落库）：缺口令/校验不过
-    // 一律 ConfigError → 静默返回（Cron 无响应可回），绝不"没配就放行"。
-    sessionSecret = await getSessionSecret(env.DB)
-    tokenEncKey = await getEncKey(env.DB, config.TOKEN_PASSPHRASE)
+    d1Budget = new Budget(config.D1_QUERY_BUDGET)
+    db = withD1Budget(env.DB, d1Budget)
+    await getSessionSecret(db)
+    tokenEncKey = await getEncKey(db, config.TOKEN_PASSPHRASE)
   } catch (err) {
-    // 只有 ConfigError 才吞（转静默返回）；其它异常照常抛出，且不回显任何值。
-    if (err instanceof ConfigError) return
+    if (err instanceof ConfigError || err instanceof BudgetError) return
     throw err
   }
-  void sessionSecret
-
-  // 同步任务的运行时（db/key）必须在这里注入：Cron 在冷 isolate 里起跑，
-  // `fetch` 那条路的 `setZoneSyncRuntime` 根本没执行过，否则 `work()` 会
-  // 因 runtime 为空返回 [] → 该行被标 ok 却什么都没做（评审 Important 3）。
-  setZoneSyncRuntime({ db: env.DB, key: tokenEncKey })
-  setWorkerDomainSyncRuntime({ db: env.DB, key: tokenEncKey })
-
-  const pending = await collectPendingSync(env.DB, modules)
-  for (const task of pending) {
-    await runSync(env.DB, ctx, {
-      taskId: task.taskId,
-      runId: task.runId,
-      budget: new Budget(config.SUBREQUEST_BUDGET),
-      work: task.work,
-      cursor: task.cursor,
-    })
+  await pruneLoginFailures(db, Math.floor(Date.now() / 1000))
+  const budget = new Budget(config.SUBREQUEST_BUDGET)
+  const deps = createModuleSyncDeps(db, tokenEncKey)
+  for (const definition of modules) {
+    await runSync(db, ctx, { task: definition.createSync(deps), budget, d1Budget })
   }
 }
 
 export default {
-  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext, modules: readonly ModuleDefinition[] = MODULE_REGISTRY): Promise<Response> {
     let config: Config
+    let db: D1Database
+    let d1Budget: Budget
     let sessionSecret: string
     let tokenEncKey: CryptoKey
     try {
       config = loadConfig(env)
+      d1Budget = new Budget(config.D1_QUERY_BUDGET)
+      db = withD1Budget(env.DB, d1Budget)
       // 会话密钥与账号 Token 加密密钥在启动期取（meta 缺则生成并落库）：缺口令/校验不过
       // 一律 ConfigError → 503，绝不"没配就放行"。
-      sessionSecret = await getSessionSecret(env.DB)
-      tokenEncKey = await getEncKey(env.DB, config.TOKEN_PASSPHRASE)
+      sessionSecret = await getSessionSecret(db)
+      tokenEncKey = await getEncKey(db, config.TOKEN_PASSPHRASE)
     } catch (err) {
       // 只有 ConfigError 才转 503；其它异常照常抛出（由 runtime 处理），
       // 且不把 err 放进响应或日志，避免值经错误链外泄。
-      if (err instanceof ConfigError) return configErrorResponse()
+      if (err instanceof ConfigError || err instanceof BudgetError) return configErrorResponse()
       throw err
     }
 
@@ -212,8 +141,8 @@ export default {
     // 未创建的管理员，向导将永久不可达（首次部署锁死）。Task 5 的配置折叠在此挂载之上构建。
     // 命名空间闸门先于路由：完成后 `/setup` 及其一切变体（尾斜杠、双斜杠、`%2f`）都 302 /login，
     // 不落到默认 404 而绕过完成校验，也挡住将来在 `/setup/` 前缀下新增的路由。
-    app.use(setupNamespaceGate({ db: env.DB }))
-    app.route('/', setupRoute({ db: env.DB }))
+    app.use(setupNamespaceGate({ db: db }))
+    app.route('/', setupRoute({ db: db }))
 
     // 全站样式（spec §7.5：严格 CSP `style-src 'self'`，样式必须是外部样式表）：
     // **公开路由，必须挂在鉴权中间件之前**——否则未登录的 /login 与首次运行的 /setup
@@ -228,59 +157,49 @@ export default {
     // 受保护路由：无有效会话 → 302 /login。登录路由（/login）是公开的，不在列表里，
     // 否则未登录 POST /login 会被拦成 302 → 重定向死循环。
     //
-    // 新增受保护前缀加进 `PROTECTED_PREFIXES`；必须注册在任何 `app.route()` 之前。
-    // 每个前缀挂两个形状：`/zones` 本身 + `/zones/*` 全部子路径（TrieRouter 的 `*`
-    // 只匹配子路径，不含前缀本身）。
-    const authMw = authMiddleware({ db: env.DB, sessionSecret })
-    const PROTECTED_PREFIXES = ['/dashboard', '/accounts', '/zones', '/worker-domains', '/logout']
+    // 核心路由显式保护；模块前缀来自同一注册表，在挂载模块路由前统一注册。
+    // TrieRouter 的 /prefix/* 同时覆盖前缀本身及子路径，只注册一次，避免重复续期鉴权。
+    const authMw = authMiddleware({ db, sessionSecret })
+    const PROTECTED_PREFIXES = [...new Set(['/dashboard', '/accounts', '/logout', ...modules.map(definition => definition.manifest.prefix)])]
     for (const prefix of PROTECTED_PREFIXES) {
-      app.use(prefix, authMw)
       app.use(`${prefix}/*`, authMw)
     }
+    // 派生只在已验证（含续期后的）会话上进行；模块不接收会话签名秘密。
+    app.use('*', async (c, next) => {
+      const session = c.get('session')
+      if (session !== undefined) c.set('confirmationToken', await confirmationToken(session, sessionSecret))
+      await next()
+    })
 
     // 管理员凭据从 meta 取（/setup 写入）：首次运行已完成才挂登录路由（isSetupComplete
     // 保证 GET /login 未完成时跳 /setup）。凭据缺失（未完成）时登录路由仍挂载，但
     // isSetupComplete 会把 GET 导向 /setup，POST 走 verifyPassword(空 hash) → 401。
-    const adminUsername = (await getMeta(env.DB, META_KEYS.adminUsername)) ?? ''
-    const adminPasswordHash = (await getMeta(env.DB, META_KEYS.adminPasswordHash)) ?? ''
+    const adminUsername = (await getMeta(db, META_KEYS.adminUsername)) ?? ''
+    const adminPasswordHash = (await getMeta(db, META_KEYS.adminPasswordHash)) ?? ''
     app.route(
       '/',
       loginRoute({
         kv: env.RATE_LIMIT,
-        db: env.DB,
+        db,
         adminUsername,
         adminPasswordHash,
         sessionSecret,
-        isSetupComplete: () => isSetupComplete(env.DB),
+        isSetupComplete: () => isSetupComplete(db),
       }),
     )
     // 登出（spec §7.3 精确吊销）：吊销当前会话的 jti 并清 Cookie。
-    app.route('/', logoutRoute({ db: env.DB }))
+    app.route('/', logoutRoute({ db: db }))
 
     // 账号管理（spec §7.2）：添加/删除 Cloudflare 账号，Token 只以密文落库。
-    app.route('/accounts', accountsRoutes({ db: env.DB, tokenEncKey }))
+    const budget = new Budget(config.SUBREQUEST_BUDGET)
+    app.route('/accounts', accountsRoutes({ db, tokenEncKey, budget }))
 
-    // Zone 模块（spec §8）：路由依赖经参数注入（窄注入，模块不读 env）。
-    // 同步任务的 db/key 是运行时资源，经 setZoneSyncRuntime 注入（SyncTaskDef 无参）。
-    setZoneSyncRuntime({ db: env.DB, key: tokenEncKey })
-    // Workers 自定义域同步任务的运行时（db/key）同样在这里注入（SyncTaskDef 无参）。
-    setWorkerDomainSyncRuntime({ db: env.DB, key: tokenEncKey })
-    app.route(
-      '/zones',
-      zoneRoutes({
-        db: env.DB,
-        tokenEncKey,
-        subrequestBudget: config.SUBREQUEST_BUDGET,
-      }),
-    )
-    app.route(
-      '/worker-domains',
-      workerDomainRoutes({
-        db: env.DB,
-        tokenEncKey,
-        subrequestBudget: config.SUBREQUEST_BUDGET,
-      }),
-    )
+    // 路由与同步工厂共用注册表；实际 D1 提交、密钥及预算由服务闭包持有。
+    for (const definition of modules) {
+      app.route(definition.manifest.prefix, definition.createRoutes(
+        createModuleRouteDeps(db, tokenEncKey, budget, d1Budget, definition),
+      ))
+    }
 
     // 登录后的落地页（spec §1/§2）。登录成功 302 到 `/`，故这里必须把 `/` 收口到
     // 仪表盘——否则用户登录后撞 404，跨账号视图（产品全部意义）反而不可达。
@@ -291,31 +210,18 @@ export default {
     // `/worker-domains` 共用 `views/dashboard-view` 的装配函数，避免三处走偏。
     app.get('/dashboard', async (c) => {
       const [accounts, zones, domains] = await Promise.all([
-        query<AccountRow>(env.DB, 'SELECT id, name, cf_account_id, scopes, scopes_probed_at FROM accounts'),
-        query<ZoneRow>(env.DB, 'SELECT account_id, zone_id, name, status, assigned_ns FROM zones'),
+        query<AccountRow>(db, 'SELECT id, name, cf_account_id, scopes, scopes_probed_at FROM accounts'),
+        query<ZoneRow>(db, 'SELECT account_id, zone_id, name, status, paused, assigned_ns FROM zones'),
         query<WorkerDomainRow>(
-          env.DB,
-          'SELECT account_id, domain, worker_name, zone, status FROM worker_domains',
+          db,
+          'SELECT account_id, domain, domain_id, worker_name, zone, status FROM worker_domains',
         ),
       ])
-      // 全页共用一个二次确认 token（与两个模块页面同一约定）。
-      //
-      // **期望值侧的 Cookie 必须在这里下发**：账号表单渲染在本页（`/dashboard`、`/`），
-      // 而两个模块路由只在各自前缀（`/zones`、`/worker-domains`）下发同名 Cookie——
-      // 没有这一条，`POST /accounts` 的 `readConfirmCookie` 恒为 undefined，双提交必拒。
-      //
-      // 本页 Cookie 用 `path: '/'`；模块页用更长的 path。同名 Cookie 在请求头里按
-      // path 长度降序排列（RFC 6265 §5.4），故 `readConfirmCookie` 取到的总是当前页
-      // 那一个，多标签页也不会串。
-      const confirmToken = newConfirmToken()
-      setCookie(c, CONFIRM_COOKIE_NAME, confirmToken, {
-        httpOnly: true,
-        secure: true,
-        sameSite: 'Strict',
-        path: '/',
-        maxAge: CONFIRM_COOKIE_MAX_AGE_SECONDS,
-      })
-      return c.html(renderDashboardFromRows({ accounts, zones, domains }, confirmToken))
+      // 所有页面使用当前会话的稳定 token；根 Cookie 统一下发并清理旧模块路径值。
+      const confirmToken = c.get('confirmationToken')
+      const response = c.html(renderDashboardFromRows({ accounts, zones, domains }, confirmToken))
+      setConfirmationCookies(response.headers, confirmToken)
+      return response
     })
 
     // 未匹配任何路由：卡片页 404（原先落到 Hono 默认的纯文本 404，与全站风格脱节）。
@@ -339,9 +245,8 @@ export default {
   // 缺口令/校验不过即直接返回，不跑同步、不打 CF。Cron 没有响应可回，故静默返回
   // （绝不"没配就放行"）。
   //
-  // 生产唯一的派发路径：扫 sync_runs 里 status='partial' 的任务，逐个从游标续跑。
-  // 工作项由注册表模块提供（Task 12/13 的 syncZones / syncWorkerDomains）。
-  // 测试通过在注册表里注入夹具模块驱动本路径（无测试专用分支）。
+  // Cron 按注册任务派发；runner 在取得租约后选择活动轮次或创建新保鲜轮次。
+  // 工作项由同一注册表的模块工厂构造，测试夹具也走相同派发路径。
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     await runScheduled(env, ctx)
   },

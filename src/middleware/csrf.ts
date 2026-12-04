@@ -9,10 +9,10 @@
  *    绝不"没有 Origin 就放行"（`curl` 与老客户端没有这两个头，但本控制台只有浏览器一个客户端，
  *    宁可拒）。比较不做前缀/后缀匹配，故 `https://cf-hub.test.evil.example` 这类伪装必然不等。
  *
- * 2. **双提交 token**：期望值在 HttpOnly Cookie 里（`cfhub-confirm`），表单回传值必须
- *    与之一致（`services/mutation.ts` 的 `runMutation` 做常量时间比较）。跨站伪造的
- *    表单带不出 Cookie，故双提交成立。本模块只提供读 Cookie 的公用实现，比对仍由
- *    管线负责——写操作只有一条验证路径（A3）。
+ * 2. **会话绑定双提交**：表单与根路径 HttpOnly Cookie 的值还必须等于认证后
+ *    派生的当前会话期望值，任意自选 Cookie 与表单匹配不能放行。
+ *    公共实现位于 `services/confirmation.ts`，业务 apply 前由 `runMutation` 校验。
+ *    初始化、登录、登出及缓存同步仍遵循各自的认证/Origin 职责。
  *
  * 中间件挂在 `index.ts`、**注册在鉴权中间件之前，故 csrf 先跑**：未登录的跨站写请求
  * 拿到 403 而不是 302 `/login`——跨站请求本就不该被引导去登录，403 也顺带不泄露
@@ -25,10 +25,9 @@
 
 import { createMiddleware } from 'hono/factory'
 import { errorPage } from '../views/error'
-import type { Env, Variables } from '../index'
+import type { Env, Variables } from '../app-types'
 
-/** 建/删表单二次确认 token 的 Cookie 名（HttpOnly，双提交的"期望值"侧）。 */
-export const CONFIRM_COOKIE_NAME = 'cfhub-confirm'
+export { CONFIRM_COOKIE_NAME, readConfirmCookie } from '../services/confirmation'
 
 /** 跨站变更请求。固定串，不含 Origin 原文（防回显）。 */
 const CSRF_REJECTED_BODY = '403 拒绝跨站请求'
@@ -93,25 +92,6 @@ export function isSameOrigin(origin: string | undefined, expectedOrigin: string)
   const actual = normalizeOrigin(origin)
   if (actual === null) return false
   return actual === normalizeOrigin(expectedOrigin)
-}
-
-/**
- * 从 `Cookie` 头里取双提交的期望值 token（无则 undefined → 管线 fail-closed 拒绝）。
- *
- * 各模块路由共用这一份实现：比对逻辑只在 `runMutation` 里（A3），这里只负责取值。
- */
-export function readConfirmCookie(
-  c: { req: { header(name: string): string | undefined } },
-): string | undefined {
-  const header = c.req.header('cookie')
-  if (header === undefined || header === '') return undefined
-  for (const part of header.split(';')) {
-    const trimmed = part.trim()
-    if (trimmed.startsWith(`${CONFIRM_COOKIE_NAME}=`)) {
-      return trimmed.slice(CONFIRM_COOKIE_NAME.length + 1)
-    }
-  }
-  return undefined
 }
 
 export interface CsrfProtectOptions {

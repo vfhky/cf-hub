@@ -99,17 +99,35 @@ describe('token: 口令派生密钥 + 密钥校验', () => {
     await expect(decryptToken(k2, ROW, sealed.cipher)).rejects.toBeInstanceOf(DecryptError)
   })
 
-  it('同盐第二次派生命中缓存（同一 CryptoKey 对象）', async () => {
+  it('低层同盐重新派生，密钥可互相解密但不共享缓存对象', async () => {
     const salt = generateEncKeySalt()
-    expect(await deriveKey(PASSPHRASE, salt)).toBe(await deriveKey(PASSPHRASE, salt))
+    const first = await deriveKey(PASSPHRASE, salt)
+    const second = await deriveKey(PASSPHRASE, salt)
+    expect(second).not.toBe(first)
+    const sealed = await encryptToken(first, ROW, PLAINTEXT)
+    expect(await decryptToken(second, ROW, sealed.cipher)).toBe(PLAINTEXT)
+  })
+
+  it('同盐不同口令不能复用正确密钥', async () => {
+    const salt = generateEncKeySalt()
+    const first = await deriveKey(PASSPHRASE, salt)
+    const sealed = await encryptToken(first, ROW, PLAINTEXT)
+    const wrong = await deriveKey('wrong', salt)
+    await expect(decryptToken(wrong, ROW, sealed.cipher)).rejects.toBeInstanceOf(DecryptError)
+  })
+
+  it('同口令同盐但不同迭代数产生不同密钥', async () => {
+    const salt = generateEncKeySalt()
+    const key = await deriveKey(PASSPHRASE, salt, { algorithm: 'PBKDF2-SHA256', iterations: 10_000 })
+    const sealed = await encryptToken(key, ROW, PLAINTEXT)
+    const different = await deriveKey(PASSPHRASE, salt, { algorithm: 'PBKDF2-SHA256', iterations: 11_000 })
+    await expect(decryptToken(different, ROW, sealed.cipher)).rejects.toBeInstanceOf(DecryptError)
   })
 
   it('makeKeyCheck / verifyKeyCheck 正确口令通过、错误口令不通过', async () => {
     const salt = generateEncKeySalt()
     const check = await makeKeyCheck(await deriveKey(PASSPHRASE, salt))
     expect(await verifyKeyCheck(await deriveKey(PASSPHRASE, salt), check)).toBe(true)
-    // 错误口令必须换盐：缓存键是盐（见上一用例），同盐会命中返回同一密钥，
-    // 那样就验不出"口令错"——换盐强制真正用错误口令重新派生。
-    expect(await verifyKeyCheck(await deriveKey('wrong', generateEncKeySalt()), check)).toBe(false)
+    expect(await verifyKeyCheck(await deriveKey('wrong', salt), check)).toBe(false)
   })
 })

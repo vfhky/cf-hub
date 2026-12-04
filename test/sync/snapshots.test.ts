@@ -1,0 +1,233 @@
+import { beforeEach, afterEach, describe, expect, inject, it, vi } from 'vitest'
+import { env, applyD1Migrations } from 'cloudflare:test'
+import { exec, query } from '../../src/db/client'
+import { clearMeta, seedSetup } from '../helpers/seed'
+import { encryptToken } from '../../src/crypto/token'
+import { getEncKey } from '../../src/services/secrets'
+import { Budget } from '../../src/services/budget'
+import { runSync } from '../../src/sync/runner'
+import { acquireLock, releaseLock } from '../../src/sync/lock'
+import { createZoneSync } from '../../src/modules/zone/sync'
+import { createWorkerDomainSync } from '../../src/modules/workers-domain/sync'
+import { createModuleSyncDeps } from '../../src/services/module-deps'
+import { runScheduled } from '../../src/index'
+
+const migrations = inject('migrations')
+const passphrase = 'test-passphrase-for-cf-hub-vitest-suite'
+const ctx = { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext
+let key: CryptoKey
+let fetcher: ReturnType<typeof vi.fn>
+
+async function account(id: string): Promise<void> {
+  const sealed = await encryptToken(key, id, 'test-only-token')
+  await exec(env.DB, 'INSERT INTO accounts (id, name, cf_account_id, token_cipher, nonce) VALUES (?, ?, ?, ?, ?)', id, id, `cf-${id}`, sealed.cipher, sealed.nonce)
+}
+async function row(runId = 'snapshot'): Promise<{ status: string; cursor: string | null }> {
+  return (await query<{ status: string; cursor: string | null }>(env.DB, 'SELECT status, cursor FROM sync_runs WHERE id = ?', runId))[0]!
+}
+async function zones(accountId = 'a'): Promise<string[]> {
+  return (await query<{ zone_id: string }>(env.DB, 'SELECT zone_id FROM zones WHERE account_id = ? ORDER BY zone_id', accountId)).map(r => r.zone_id)
+}
+function response(result: unknown, resultInfo?: unknown, status = 200): Response {
+  return Response.json({ success: status === 200, result, result_info: resultInfo, errors: status === 403 ? [{ code: 9109 }] : [] }, { status })
+}
+function page(number: number): Response {
+  return response([{ id: `fresh-${number}`, name: `page${number}.example.com`, status: 'active', paused: false }], { page: number, per_page: 50, count: 1, total_count: 2, total_pages: 2 })
+}
+
+// 每次执行绑定该次数据库与密钥，不共享可变运行时。
+async function run(factory = createZoneSync, budget = 10, db = env.DB, runId = 'snapshot') {
+  const task = factory(createModuleSyncDeps(db, key))
+  return runSync(db, ctx, { task, runId, budget: new Budget(budget) })
+}
+
+/** 计数或故障注入仍转发真实 D1；batch 的中途 SQL 错误由真实事务回滚。 */
+function observeDb(db: D1Database, failCacheBatch = 0) {
+  let calls = 0
+  let cacheBatches = 0
+  const raw = new WeakMap<object, D1PreparedStatement>()
+  const sql = new WeakMap<object, string>()
+  function wrap(statement: D1PreparedStatement, text: string): D1PreparedStatement {
+    const proxy = new Proxy(statement, { get(target, property) {
+      if (property === 'bind') return (...values: unknown[]) => wrap(target.bind(...values), text)
+      const value = Reflect.get(target, property)
+      if (typeof value !== 'function') return value
+      return (...args: unknown[]) => { calls++; return value.apply(target, args) }
+    } })
+    raw.set(proxy, statement)
+    sql.set(proxy, text)
+    return proxy
+  }
+  const proxy = new Proxy(db, { get(target, property) {
+    if (property === 'prepare') return (text: string) => wrap(target.prepare(text), text)
+    if (property === 'batch') return (statements: D1PreparedStatement[]) => {
+      calls++
+      const list = statements.map(statement => raw.get(statement) ?? statement)
+      if (statements.some(statement => sql.get(statement)?.includes('INSERT INTO zones'))) {
+        cacheBatches++
+        if (cacheBatches === failCacheBatch) list.push(target.prepare("SELECT json('test transaction failure')"))
+      }
+      return target.batch(list)
+    }
+    const value = Reflect.get(target, property)
+    return typeof value === 'function' ? value.bind(target) : value
+  } })
+  return { db: proxy, calls: () => calls }
+}
+
+beforeEach(async () => {
+  await applyD1Migrations(env.DB, migrations)
+  for (const table of ['sync_locks', 'sync_runs', 'accounts', 'audit']) await exec(env.DB, `DELETE FROM ${table}`)
+  await clearMeta(env.DB)
+  await seedSetup(env.DB, { username: 'admin', password: 'test-admin-password-for-snapshot-suite', passphrase })
+  key = await getEncKey(env.DB, passphrase)
+  await account('a')
+  await account('b')
+  for (const id of ['a', 'b']) await exec(env.DB, 'INSERT INTO zones (account_id, zone_id, name, status) VALUES (?, ?, ?, ?)', id, `old-${id}`, `${id}.example.com`, 'active')
+  fetcher = vi.fn(async (input: string | URL | Request) => {
+    const url = new URL(String(input))
+    return url.pathname.endsWith('/zones') ? page(Number(url.searchParams.get('page'))) : response([])
+  })
+  vi.stubGlobal('fetch', fetcher)
+})
+afterEach(() => vi.unstubAllGlobals())
+
+describe('持久完整快照', () => {
+  it.each([
+    { resultInfo: { page: 1, count: 1, total_pages: 1, total_count: 2 } },
+    { resultInfo: { page: 1, per_page: 0, count: 1 } },
+    { resultInfo: [] },
+  ])('畸形或矛盾分页元数据不确认完整快照：%j', async ({ resultInfo }) => {
+    fetcher.mockImplementation(async () => response([{ id: 'fresh', name: 'fresh.example.com' }], resultInfo))
+    expect((await run()).status).toBe('partial')
+    expect(await zones()).toEqual(['old-a'])
+    expect(JSON.parse((await row()).cursor!).page).toBe(1)
+  })
+  it('两页成功后才清理该账号未见资源，不删除其他账号缓存', async () => {
+    const result = await run(createZoneSync, 2)
+    expect(result.status).toBe('partial')
+    expect(await zones()).toEqual(['fresh-1', 'fresh-2'])
+    expect(await zones('b')).toEqual(['old-b'])
+    const urls = fetcher.mock.calls.map(call => new URL(String(call[0])))
+    expect(urls.map(url => url.searchParams.get('page'))).toEqual(['1', '2'])
+    expect(urls.map(url => url.searchParams.get('account.id'))).toEqual(['cf-a', 'cf-a'])
+  })
+  it('第一页耗尽预算：缓存和带账号快照的页游标同时提交，不提前 prune', async () => {
+    expect((await run(createZoneSync, 1)).status).toBe('partial')
+    expect(await zones()).toEqual(['fresh-1', 'old-a'])
+    expect(JSON.parse((await row()).cursor!)).toEqual({ version: 1, accounts: ['a', 'b'], accountIndex: 0, page: 2 })
+  })
+  it.each([{ status: 429, want: 'partial' }, { status: 403, want: 'failed' }, { status: 200, want: 'partial' }])('第二页失败 $status：保留旧缓存和最后已提交游标', async ({ status, want }) => {
+    fetcher.mockImplementation(async (input: string | URL | Request) => {
+      const url = new URL(String(input))
+      return url.searchParams.get('page') === '1' ? page(1) : response(status === 200 ? [55] : null, undefined, status)
+    })
+    expect((await run()).status).toBe(want)
+    expect(await zones()).toEqual(['fresh-1', 'old-a'])
+    expect(JSON.parse((await row()).cursor!).page).toBe(2)
+  })
+  it('最后页事务失败：seen/cache/cursor 均回滚，下一调用重放该页完成对账', async () => {
+    const observed = observeDb(env.DB, 2)
+    expect((await run(createZoneSync, 10, observed.db)).status).toBe('partial')
+    expect(await zones()).toEqual(['fresh-1', 'old-a'])
+    expect(JSON.parse((await row()).cursor!).page).toBe(2)
+    expect((await query(env.DB, 'SELECT resource_id FROM sync_seen WHERE resource_id = ?', 'fresh-2'))).toHaveLength(0)
+    expect((await run()).status).toBe('ok')
+    expect(await zones()).toEqual(['fresh-1', 'fresh-2'])
+  })
+  it('账号快照稳定：删除已完成账号后仅继续旧快照账号，新账号等下一轮', async () => {
+    fetcher.mockImplementation(async () => response([]))
+    expect((await run(createZoneSync, 1)).status).toBe('partial')
+    await exec(env.DB, 'DELETE FROM accounts WHERE id = ?', 'a')
+    await account('c')
+    fetcher.mockClear()
+    expect((await run()).status).toBe('ok')
+    expect(fetcher.mock.calls.map(call => new URL(String(call[0])).searchParams.get('account.id'))).toEqual(['cf-b'])
+  })
+  it('旧数字游标保守重启第一页，不把数组下标当新分页位置', async () => {
+    await exec(env.DB, 'INSERT INTO sync_runs (id, task, status, cursor) VALUES (?, ?, ?, ?)', 'snapshot', 'syncZones', 'partial', '1')
+    await run(createZoneSync, 1)
+    const url = new URL(String(fetcher.mock.calls[0]?.[0]))
+    expect(url.searchParams.get('account.id')).toBe('cf-a')
+    expect(url.searchParams.get('page')).toBe('1')
+    expect(JSON.parse((await row()).cursor!).page).toBe(2)
+  })
+  it('Workers SinglePage 显式表明还有页面时不能作为完整快照 prune', async () => {
+    await exec(env.DB, 'INSERT INTO worker_domains (account_id, domain, worker_name, status, domain_id) VALUES (?, ?, ?, ?, ?)', 'a', 'old.example.com', 'worker', 'enabled', 'old-domain')
+    fetcher.mockImplementation(async () => response([], { page: 1, total_pages: 2 }))
+    expect((await run(createWorkerDomainSync)).status).toBe('partial')
+    expect(await query(env.DB, 'SELECT domain FROM worker_domains')).toEqual([{ domain: 'old.example.com' }])
+  })
+})
+
+describe('调度与拥有者边界', () => {
+  it('并发调用不能替换在跑任务的 D1 预算与运行时', async () => {
+    const first = observeDb(env.DB)
+    const second = observeDb(env.DB)
+    let entered!: () => void
+    let unblock!: () => void
+    const started = new Promise<void>(resolve => { entered = resolve })
+    const gate = new Promise<void>(resolve => { unblock = resolve })
+    fetcher.mockImplementation(async (input: string | URL | Request) => {
+      const url = new URL(String(input))
+      if (url.searchParams.get('page') === '1') { entered(); await gate }
+      return url.pathname.endsWith('/zones') ? page(Number(url.searchParams.get('page'))) : response([])
+    })
+    const active = runScheduled({ ...env, DB: first.db, TOKEN_PASSPHRASE: passphrase }, ctx)
+    await started
+    await runScheduled({ ...env, DB: second.db, TOKEN_PASSPHRASE: passphrase }, ctx)
+    const calls = second.calls()
+    unblock()
+    await active
+    expect(second.calls()).toBe(calls)
+  })
+  it('没有 partial 也为真实注册任务启动新保鲜轮次', async () => {
+    fetcher.mockImplementation(async () => response([]))
+    await runScheduled({ ...env, TOKEN_PASSPHRASE: passphrase }, ctx)
+    expect(fetcher.mock.calls).toHaveLength(4)
+    expect((await query<{ status: string }>(env.DB, 'SELECT status FROM sync_runs')).map(r => r.status)).toEqual(['ok', 'ok'])
+  })
+  it('崩溃 running 可恢复，不被历史状态永久卡住', async () => {
+    await exec(env.DB, 'INSERT INTO sync_runs (id, task, status, cursor) VALUES (?, ?, ?, ?)', 'crashed', 'syncZones', 'running', '0')
+    await acquireLock(env.DB, 'crashed-owner')
+    await exec(env.DB, 'UPDATE sync_locks SET expires_at = 0')
+    fetcher.mockImplementation(async () => response([]))
+    await runScheduled({ ...env, TOKEN_PASSPHRASE: passphrase }, ctx)
+    expect((await row('crashed')).status).toBe('ok')
+    expect(fetcher.mock.calls).toHaveLength(4)
+  })
+  it('多个模块共享一个 CF 预算，不给每个任务重置', async () => {
+    for (const task of ['syncZones', 'syncWorkerDomains']) await exec(env.DB, 'INSERT INTO sync_runs (id, task, status, cursor) VALUES (?, ?, ?, ?)', task, task, 'partial', '0')
+    fetcher.mockImplementation(async () => response([]))
+    await runScheduled({ ...env, TOKEN_PASSPHRASE: passphrase, SUBREQUEST_BUDGET: '1' }, ctx)
+    expect(fetcher.mock.calls).toHaveLength(1)
+    expect((await query<{ status: string }>(env.DB, 'SELECT status FROM sync_runs')).map(r => r.status)).toEqual(['partial', 'partial'])
+  })
+  it('包含入口成本，D1 调用超过50前留 partial，而非每资源自动提交', async () => {
+    for (let i = 0; i < 12; i++) await account(`extra-${i}`)
+    await exec(env.DB, 'INSERT INTO sync_runs (id, task, status, cursor) VALUES (?, ?, ?, ?)', 'cost-run', 'syncZones', 'partial', '0')
+    fetcher.mockImplementation(async () => response([]))
+    const observed = observeDb(env.DB)
+    await runScheduled({ ...env, DB: observed.db, TOKEN_PASSPHRASE: passphrase, SUBREQUEST_BUDGET: '1000' }, ctx)
+    expect(observed.calls()).toBeLessThanOrEqual(50)
+    expect((await query<{ status: string }>(env.DB, 'SELECT status FROM sync_runs')).some(r => r.status === 'partial')).toBe(true)
+  })
+  it('请求尚在途时租约被接管，旧调用不能提交资源、进度或释放新锁', async () => {
+    let unblock!: () => void
+    let entered!: () => void
+    const pending = new Promise<void>(resolve => { entered = resolve })
+    const gate = new Promise<void>(resolve => { unblock = resolve })
+    fetcher.mockImplementation(async () => { entered(); await gate; return page(1) })
+    const oldRun = run(createZoneSync, 1)
+    await pending
+    await exec(env.DB, 'UPDATE sync_locks SET expires_at = 0')
+    expect(await acquireLock(env.DB, 'new-owner')).toBe(true)
+    const before = await row()
+    unblock()
+    await oldRun.catch(() => undefined)
+    expect(await zones()).toEqual(['old-a'])
+    expect(await row()).toEqual(before)
+    expect(await acquireLock(env.DB, 'third-owner')).toBe(false)
+    await releaseLock(env.DB, 'new-owner')
+  })
+})

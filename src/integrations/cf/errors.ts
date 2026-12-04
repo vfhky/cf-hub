@@ -62,8 +62,7 @@ export function classifyError(status: number, body: string): CfErrorKind {
 /**
  * CF 调用失败。
  *
- * 消息是固定串 + 状态码，**绝不含响应体、请求头、Token 明文**；`cause` 由调用方
- * 决定是否挂（挂也要保证 cause 链干净，见 `client.ts`）。
+ * 消息是固定串 + 状态码，绝不含响应体、请求头、Token 明文或底层 cause。
  */
 export class CfError extends Error {
   /** 错误分类（spec §8）。 */
@@ -96,7 +95,7 @@ export async function cfErrorFromResponse(res: Response): Promise<CfError> {
 }
 
 /**
- * `cfRequest` 的失败判定：`response.ok` 为假即失败。
+ * HTTP 层失败判定，不替代 success/result 与资源形状的校验。
  *
  * 单独导出是为了让调用方（Task 12/13）与测试用**同一个**判定，而不是各自写
  * `res.status >= 400`（`ok` 的边界是 200–299，手写比较最容易在 3xx 上分叉）。

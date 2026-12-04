@@ -5,14 +5,9 @@
  * `verifyPassword`（PBKDF2-SHA256，Task 5）。两者任一不过一律 401，响应体
  * 完全相同——不泄露"用户名是否存在"（防 A2 用户名枚举）。
  *
- * 限流（A2 防线）：按 IP 维度（单主体下用户名维度无意义，spec §7.4），KV 计数，
- * 指数退避。KV 只承载可丢的计数（最终一致无妨，spec §11）。
- *   - 每个 IP 一个计数器，值为连续失败次数；TTL 即退避窗口。
- *   - 第 `RATE_LIMIT_MAX_FAILURES` 次失败起，计数器进入"退避态"：TTL 拉长到
- *     `base * 2^(fails - MAX)`（封顶 `RATE_LIMIT_MAX_BACKOFF_SECONDS`）。
- *   - 退避态内（计数器仍在）的请求**先于密码校验**直接 429——连正确密码也拒，
- *     真正"退避"而非仅计数。
- *   - 成功登录删除计数器（清零失败）。
+ * 限流按 IP 维度由 D1 原子累计；失败历史与封禁期限分开，KV 仅缓存封禁截止时间。
+ * 封禁先于密码校验；KV 读写失败不绕过 D1，也不使登录返回500。
+ * 成功登录清理该 IP 失败状态，封禁期间不累计或延长期限。
  *
  * 不变量：
  * - 明文密码只在 `verifyPassword` 调用期间存在，不落盘、不进日志、不回显、不进错误链。
@@ -26,19 +21,15 @@ import { getConnInfo } from 'hono/cloudflare-workers'
 import { verifyPassword } from '../crypto/password'
 import { issueSession } from './session'
 import { loginPage } from '../views/login'
-import type { Env, Variables } from '../index'
-
-/** 连续失败达到该次数即进入指数退避（第 N+1 次请求起 429）。 */
-export const RATE_LIMIT_MAX_FAILURES = 5
-
-/** 退避窗口基数（秒）：首次进入退避的封禁时长。KV 要求 `expirationTtl >= 60`，故取 60。 */
-export const RATE_LIMIT_BASE_BACKOFF_SECONDS = 60
-
-/** 退避窗口上限（秒）：指数退避封顶，避免窗口无限拉长。 */
-export const RATE_LIMIT_MAX_BACKOFF_SECONDS = 60 * 60
-
-/** 限流 key 前缀。 */
-const RATE_LIMIT_KEY_PREFIX = 'rl:'
+import type { Env, Variables } from '../app-types'
+import {
+  rateLimitKey, isLoginBlocked, recordLoginFailure, clearLoginFailures,
+  RATE_LIMIT_BASE_BACKOFF_SECONDS,
+} from './rate-limit'
+export {
+  rateLimitKey, RATE_LIMIT_MAX_FAILURES, RATE_LIMIT_BASE_BACKOFF_SECONDS,
+  RATE_LIMIT_MAX_BACKOFF_SECONDS,
+} from './rate-limit'
 
 /** 用户名或密码错误。固定串，不含任何用户输入。 */
 const LOGIN_FAILED_BODY = '用户名或密码错误'
@@ -59,45 +50,6 @@ function clientIp(c: { req: { header(name: string): string | undefined } }): str
     // 取不到就落到 'unknown'：所有取不到 IP 的请求共享一个桶（更保守，不会放行）。
   }
   return 'unknown'
-}
-
-/** IP → base64url(sha256(ip))。限流 key 用摘要，KV 里不出现 IP 原文。 */
-async function ipDigest(ip: string): Promise<string> {
-  const digest = new Uint8Array(
-    await crypto.subtle.digest('SHA-256', new TextEncoder().encode(ip)),
-  )
-  let binary = ''
-  for (let i = 0; i < digest.length; i++) binary += String.fromCharCode(digest[i])
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
-}
-
-/** 限流 key：`rl:<sha256(ip)>`。导出供测试断言"不含 IP/用户名原文"。 */
-export async function rateLimitKey(ip: string): Promise<string> {
-  return `${RATE_LIMIT_KEY_PREFIX}${await ipDigest(ip)}`
-}
-
-/** 指数退避窗口（秒）：`base * 2^(fails - MAX)`，封顶 MAX。 */
-function backoffSeconds(fails: number): number {
-  const exp = Math.max(0, fails - RATE_LIMIT_MAX_FAILURES)
-  // 2^exp 可能溢出，先封顶指数再算。
-  const cappedExp = Math.min(exp, 30)
-  const window = RATE_LIMIT_BASE_BACKOFF_SECONDS * 2 ** cappedExp
-  return Math.min(window, RATE_LIMIT_MAX_BACKOFF_SECONDS)
-}
-
-/** 读当前失败计数；无 key / 坏值一律 0（fail-closed：坏值当"未计数"，不放大也不放行）。 */
-async function readFails(kv: KVNamespace, key: string): Promise<number> {
-  const raw = await kv.get(key)
-  if (raw === null) return 0
-  const n = Number.parseInt(raw, 10)
-  return Number.isSafeInteger(n) && n > 0 ? n : 0
-}
-
-/** 记一次失败：计数 +1，并按退避窗口设 TTL（KV 计数可丢，最终一致无妨）。 */
-async function recordFailure(kv: KVNamespace, key: string, fails: number): Promise<void> {
-  const next = fails + 1
-  const ttl = next >= RATE_LIMIT_MAX_FAILURES ? backoffSeconds(next) : RATE_LIMIT_BASE_BACKOFF_SECONDS
-  await kv.put(key, String(next), { expirationTtl: ttl })
 }
 
 /** 429 响应：固定体 + 安全头，不签发 Cookie。 */
@@ -121,7 +73,7 @@ function loginFailedResponse(): Response {
 }
 
 export interface LoginRouteOptions {
-  /** KV 绑定（限流计数）。 */
+  /** KV 绑定（已确认封禁状态的辅助缓存）。 */
   kv: KVNamespace
   /** 从 meta 读出的管理员用户名（`/setup` 写入）。 */
   adminUsername: string
@@ -160,8 +112,7 @@ export function loginRoute(options: LoginRouteOptions): Hono<{ Bindings: Env; Va
     const key = await rateLimitKey(ip)
 
     // 限流先于密码校验：退避态内连正确密码也拒（真正的指数退避）。
-    const fails = await readFails(kv, key)
-    if (fails >= RATE_LIMIT_MAX_FAILURES) return rateLimitedResponse()
+    if (await isLoginBlocked(db, kv, key, Math.floor(Date.now() / 1000))) return rateLimitedResponse()
 
     // 只取 form 字段；缺字段按空串处理（空用户名/空密码都会校验失败）。
     const form = await c.req.formData().catch(() => null)
@@ -176,12 +127,12 @@ export function loginRoute(options: LoginRouteOptions): Hono<{ Bindings: Env; Va
     const passOk = await verifyPassword(adminPasswordHash, pass)
 
     if (!userOk || !passOk) {
-      await recordFailure(kv, key, fails)
+      await recordLoginFailure(db, kv, key, Math.floor(Date.now() / 1000))
       return loginFailedResponse()
     }
 
     // 成功：清零失败计数，签发会话（先签后写库，secret 不可用抛 SessionError）。
-    await kv.delete(key)
+    await clearLoginFailures(db, kv, key)
     const { cookie } = await issueSession(db, adminUsername, sessionSecret)
     return new Response(null, {
       status: 302,

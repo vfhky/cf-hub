@@ -22,8 +22,6 @@ import { exec, query } from '../src/db/client'
 import { encryptToken } from '../src/crypto/token'
 import { getEncKey } from '../src/services/secrets'
 import { seedSetup, clearMeta } from './helpers/seed'
-import { setZoneSyncRuntime } from '../src/modules/zone/sync'
-import { setWorkerDomainSyncRuntime } from '../src/modules/workers-domain/sync'
 import { CF_API_BASE } from '../src/integrations/cf/client'
 import type { TestMigration } from './global-setup'
 
@@ -70,7 +68,7 @@ async function runRows(): Promise<SyncRunRow[]> {
 
 /** 全局锁行（`lock:global`）：非空 = 锁被持有。 */
 async function lockRows(): Promise<{ id: string }[]> {
-  return query<{ id: string }>(env.DB, "SELECT id FROM sync_runs WHERE id = 'lock:global'")
+  return query<{ id: string }>(env.DB, "SELECT name AS id FROM sync_locks WHERE name = 'lock:global'")
 }
 
 /**
@@ -110,7 +108,7 @@ beforeEach(async () => {
   vi.stubGlobal('fetch', fetchMock)
 
   await applyD1Migrations(env.DB, migrations)
-  for (const table of ['zones', 'worker_domains', 'accounts', 'audit', 'sessions', 'sync_runs']) {
+  for (const table of ['zones', 'worker_domains', 'accounts', 'audit', 'sessions', 'sync_locks', 'sync_runs']) {
     await exec(env.DB, `DELETE FROM ${table}`)
   }
   // default project 无 secret 绑定：注入口令以越过 fail-closed（同 zone.test.ts 同法）。
@@ -120,10 +118,6 @@ beforeEach(async () => {
   await seedSetup(env.DB, { username: USERNAME, password: PASSWORD, passphrase: TOKEN_PASSPHRASE })
 
   const key = await getEncKey(env.DB, TOKEN_PASSPHRASE)
-  // 同步任务的运行时（db/key）在正常请求里由 index.ts 注入；本文件也走 SELF.fetch，
-  // 但显式注入同一份，避免依赖"某个用例先跑过"的隐式状态。
-  setZoneSyncRuntime({ db: env.DB, key })
-  setWorkerDomainSyncRuntime({ db: env.DB, key })
 
   const sealed = await encryptToken(key, ROW_ID, PLAINTEXT)
   FORBIDDEN_IN_BODY.push(sealed.cipher, sealed.nonce)
@@ -483,10 +477,10 @@ describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可
         result: [
           {
             id: 'wd_smoke',
-            name: 'wd.smoke.example.com',
+            hostname: 'wd.smoke.example.com',
             zone_name: 'smoke.example.com',
-            status: 'active',
-            worker_name: 'smoke-worker',
+            enabled: true,
+            service: 'smoke-worker',
           },
         ],
       })
@@ -520,7 +514,7 @@ describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可
     expect(await (await get('/worker-domains')).text()).toContain('wd.smoke.example.com')
   }, 20_000)
 
-  it('后台同步失败 → sync_runs 落 failed（状态可见，不是静默）', async () => {
+  it('后台网络失败 → sync_runs 落 partial 并保留恢复进度', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => {
@@ -534,7 +528,7 @@ describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可
 
     const row = await waitFor(async () => {
       const rows = await runRows()
-      return rows.find((r) => r.status === 'failed') ?? null
+      return rows.find((r) => r.status === 'partial') ?? null
     })
     expect(row.task).toBe('syncZones')
     expect(await lockRows()).toHaveLength(0)
