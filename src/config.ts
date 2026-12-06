@@ -19,6 +19,17 @@ export type RequiredSecret = (typeof REQUIRED_SECRETS)[number]
 /** subrequest 预算缺省值（免费档，spec §10）。可被 SUBREQUEST_BUDGET 覆盖。 */
 export const DEFAULT_SUBREQUEST_BUDGET = 50
 export const DEFAULT_D1_QUERY_BUDGET = 50
+export const WORKSPACE_PAGE_SIZE = 50 as const
+
+/** 同步片段的控制参数与预留成本；CF额度仍来自每调用共享Budget。 */
+export const SYNC_LIMITS = Object.freeze({
+  retrySeconds: 60,
+  startD1: 8,
+  pageD1: 8,
+  finishD1: 2,
+  manualResponseD1: 6,
+  candidateLimit: DEFAULT_D1_QUERY_BUDGET,
+})
 
 /**
  * 口令最小长度（字符）。当前 PBKDF2 缺省10k；长度下限不是随机熵或 CPU 可用性的证明。

@@ -11,6 +11,7 @@
  */
 
 import { escapeHtml } from './html'
+import { publicPage } from './layout'
 
 export interface LoginPageOptions {
   /** 错误提示（固定串，如"用户名或密码错误"）；无错则不渲染。 */
@@ -24,20 +25,7 @@ export function loginPage(options: LoginPageOptions = {}): string {
       ? ''
       : `<p class="error" role="alert">${escapeHtml(options.error)}</p>`
 
-  return `<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark light">
-<meta name="robots" content="noindex,nofollow">
-<title>登录 · cf-hub</title>
-<link rel="stylesheet" href="/assets/app.css">
-</head>
-<body>
-<main class="card">
-<div class="brand"><span class="mark" aria-hidden="true"></span><span class="brand-name">cf-hub</span></div>
-<p class="eyebrow">Sign in</p>
+  return publicPage('登录', `<p class="eyebrow">Sign in</p>
 <h1>登录控制台</h1>
 <p class="lede">跨账号的 Zone 与 Workers 自定义域，一屏看全。</p>
 ${errorBlock}
@@ -52,9 +40,5 @@ ${errorBlock}
 </div>
 <button class="btn btn-primary" type="submit">登录</button>
 </form>
-<p class="hint">连续失败会按 IP 限流并指数退避。</p>
-</main>
-</body>
-</html>
-`
+<p class="hint">连续失败会按 IP 限流并指数退避。</p>`)
 }

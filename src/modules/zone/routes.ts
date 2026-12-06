@@ -30,14 +30,18 @@ import { Hono, type Context } from 'hono'
 import type { ModuleRouteDeps, ModuleMutationRequest as MutationRequest, ModuleMutationOutcome as MutationOutcome } from '../types'
 import type { ReadPrepareDb } from '../../db/client'
 import type { AccountRow, ZoneRow } from '../../services/cache-types'
-import { ZONE_ROUTES } from './manifest'
+import { ZONE_ROUTES, ZONE_SYNC_TASK_ID } from './manifest'
+import { readActiveSyncRun } from '../../sync/run-state'
 import type { Env, Variables } from '../../app-types'
 import { query } from '../../db/client'
 import { readCfResult } from '../../integrations/cf/response'
 import { CfError, cfErrorFromResponse, isCfFailure } from '../../integrations/cf/errors'
 import { readConfirmCookie, setConfirmationCookies } from '../../services/confirmation'
 import { escapeHtml } from '../../views/html'
-import { renderZonePage } from '../../views/dashboard-view'
+import { listWorkspaceZones, loadWorkspaceAccounts, loadWorkspaceZone, readWorkspaceOperations, parsePage, submittedAccountId, WorkspaceContextError } from '../../services/workspace'
+import { resourceUrl, basicWorkspaceContext, publicPage } from '../../views/layout'
+import { zoneDetailPage, zoneDeleteConfirmPage, zoneCreatePage, zoneListPage } from './views'
+import { zoneManifest } from './manifest'
 import { capabilityNote, joinNs, parseZoneResult, assertZoneAccount, scopeUpdateStatement, REQUIRED_SCOPES } from './shared'
 
 export type ZoneRouteOptions = ModuleRouteDeps
@@ -60,18 +64,6 @@ interface AccountRef {
   rowId: string
   /** `accounts.cf_account_id`（CF 路径段、审计 `account` 列）。 */
   accountId: string
-}
-
-async function loadAccounts(db: ReadPrepareDb): Promise<AccountRow[]> {
-  return query<AccountRow>(
-    db,
-    'SELECT id, name, cf_account_id, scopes, scopes_probed_at FROM accounts',
-  )
-}
-
-/** 跨账号读全部 zone：页面唯一数据源（只读 D1）。 */
-async function loadZones(db: ReadPrepareDb): Promise<ZoneRow[]> {
-  return query<ZoneRow>(db, 'SELECT account_id, zone_id, name, status, paused, assigned_ns FROM zones')
 }
 
 /** 失败提示：只出固定串 + 权限名（不含响应体、不含 Token）。 */
@@ -178,6 +170,7 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
           ),
         scopeStmt,
       ],
+      cacheScopes: [{ target: 'zone', accountId: account.rowId }],
       audit: { action: 'zone.create', target: zoneId, result: 'ok' },
       cfSummary,
       html: `<div class="notice">已创建 ${escapeHtml(name)}（分配的 NS: ${escapeHtml(assignedNs ?? '—')}）</div>`,
@@ -186,17 +179,17 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
 
   /** 暂停/删除的执行体。 */
   function applyChange(
-    action: 'zone.pause' | 'zone.delete',
+    action: 'zone.pause' | 'zone.resume' | 'zone.delete',
     zoneId: string,
     account: AccountRef,
   ): (ctx: { db: ReadPrepareDb }, req: MutationRequest) => Promise<MutationOutcome> {
     return async (ctx, _req) => {
       const path = `/zones/${encodeURIComponent(zoneId)}`
       const res =
-        action === 'zone.pause'
+        action !== 'zone.delete'
           ? await cfRequest(account, path, {
               method: 'PATCH',
-              body: JSON.stringify({ paused: true }),
+              body: JSON.stringify({ paused: action === 'zone.pause' }),
             })
           : await cfRequest(account, path, { method: 'DELETE' })
       const cfSummary = `cf:status=${res.status}`
@@ -221,10 +214,10 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
       await readCfResult(res, value => {
         if (typeof value !== 'object' || value === null || Array.isArray(value)
           || (value as { id?: unknown }).id !== zoneId) throw new CfError('other', res.status)
-        if (action === 'zone.pause') {
+        if (action !== 'zone.delete') {
           const zones = parseZoneResult(value)
           assertZoneAccount(zones, account.accountId)
-          if (zones[0].paused !== true) throw new CfError('other', res.status)
+          if (zones[0].paused !== (action === 'zone.pause')) throw new CfError('other', res.status)
         }
       })
       // 成功只清除本次写能力的失败标记，与变更同事务。
@@ -235,11 +228,11 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
         new Date().toISOString(),
       )
       const statements =
-        action === 'zone.pause'
+        action !== 'zone.delete'
           ? [
               ctx.db
                 .prepare('UPDATE zones SET paused = ? WHERE account_id = ? AND zone_id = ?')
-                .bind(1, account.rowId, zoneId),
+                .bind(Number(action === 'zone.pause'), account.rowId, zoneId),
             ]
           : [
               ctx.db
@@ -248,9 +241,10 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
             ]
       return {
         statements: [...statements, scopeStmt],
+        cacheScopes: [{ target: 'zone', accountId: account.rowId }],
         audit: { action, target: zoneId, result: 'ok' },
         cfSummary,
-        html: `<div class="notice">${action === 'zone.pause' ? '已暂停' : '已删除'} ${escapeHtml(zoneId)}</div>`,
+        html: `<div class="notice">${action === 'zone.delete' ? '已删除' : action === 'zone.pause' ? '已暂停' : '已恢复'} ${escapeHtml(zoneId)}</div>`,
       }
     }
   }
@@ -258,34 +252,71 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
   /**
    * 渲染 Zone 页并刷新当前会话的根路径确认 Cookie。
    *
-   * GET 与写操作的 POST 共用：写完后**原地重渲染列表**（顶部显示管线产出的结果片段），
-   * 而不是跳到一个只有一行字的结果页——用户建完还能继续建，列表也立刻反映变更。
+   * GET与既有资源变更使用有界列表；创建成功转入确定账号的列表，失败返回独立表单。
+   * 响应只展示管线产出的脱敏结果，不接受客户端指定的返回URL。
    */
   async function renderPage(
     c: Context<{ Bindings: Env; Variables: Variables }>,
     noticeHtml?: string,
+    accountIdOverride?: string,
   ): Promise<Response> {
-    const [accounts, zones] = await Promise.all([loadAccounts(db), loadZones(db)])
-    // 所有表单复用当前会话的稳定确认值。
+    const accountId = accountIdOverride ?? (c.req.query('account') || undefined)
+    const q = c.req.query('q'), status = c.req.query('status')
+    const page = await listWorkspaceZones(db, { accountId, q, status, page: parsePage(c.req.query('page')) })
+    const accounts = await loadWorkspaceAccounts(db, accountId, page.rows.map(row => row.account_id))
+    const operationStates = await readWorkspaceOperations(db, accounts.map(row => row.id), [zoneManifest.id])
     const confirmToken = c.get('confirmationToken')
-    const response = c.html(renderZonePage(accounts, zones, confirmToken, noticeHtml))
+    const response = c.html(zoneListPage(basicWorkspaceContext(accounts, confirmToken, accountId), accounts, page, operationStates, { accountId, q, status }, noticeHtml))
     setConfirmationCookies(response.headers, confirmToken)
     return response
   }
 
+  async function renderNewPage(c: Context<{ Bindings: Env; Variables: Variables }>, noticeHtml?: string, values: { name?: string } = {}, accountId?: string): Promise<Response> {
+    const selected = accountId ?? (c.req.query('account') || undefined)
+    const accounts = await loadWorkspaceAccounts(db, selected)
+    const confirmToken = c.get('confirmationToken')
+    const response = c.html(zoneCreatePage(basicWorkspaceContext(accounts, confirmToken, selected), values, noticeHtml))
+    setConfirmationCookies(response.headers, confirmToken)
+    return response
+  }
+  app.on(ZONE_ROUTES.new.method, ZONE_ROUTES.new.path, c => renderNewPage(c))
   app.on(ZONE_ROUTES.list.method, ZONE_ROUTES.list.path, (c) => renderPage(c))
+
+  app.on(ZONE_ROUTES.detail.method, ZONE_ROUTES.detail.path, async c => {
+    const accountId = c.req.query('account')
+    const zone = await loadWorkspaceZone(db, accountId, c.req.param('id')!)
+    const [accounts, states] = await Promise.all([
+      loadWorkspaceAccounts(db, zone.account_id), readWorkspaceOperations(db, [zone.account_id], [zoneManifest.id]),
+    ])
+    const account = accounts.find(row => row.id === zone.account_id)!
+    const confirmToken = c.get('confirmationToken')
+    const response = c.html(zoneDetailPage(basicWorkspaceContext(accounts, confirmToken, account.id), account, zone, states))
+    setConfirmationCookies(response.headers, confirmToken)
+    return response
+  })
+
+  app.on(ZONE_ROUTES.deleteConfirm.method, ZONE_ROUTES.deleteConfirm.path, async c => {
+    const zone = await loadWorkspaceZone(db, c.req.query('account'), c.req.param('id')!)
+    const accounts = await loadWorkspaceAccounts(db, zone.account_id)
+    const account = accounts.find(row => row.id === zone.account_id)!
+    const confirmToken = c.get('confirmationToken')
+    const response = c.html(zoneDeleteConfirmPage(basicWorkspaceContext(accounts, confirmToken, account.id), account, zone))
+    setConfirmationCookies(response.headers, confirmToken)
+    return response
+  })
 
   app.on(ZONE_ROUTES.create.method, ZONE_ROUTES.create.path, async (c) => {
     const form = await c.req.formData().catch(() => null)
     const name = form?.get('name')
     const account = form?.get('account')
     const confirmToken = form?.get('confirm_token')
-    const accountId = typeof account === 'string' && account !== '' ? account : null
+    const accountId = submittedAccountId(account, c.req.query('account'))
     // 表单里的 account 是 D1 行 id；CF 路径要的是该行的 cf_account_id（本地查，不打 CF）。
     const accountCfId = await cfAccountIdOfRow(accountId)
     // 只从重复 Cookie 中接受与当前会话期望值匹配的候选。
     const expected = readConfirmCookie(c, c.get('confirmationToken'))
     const zoneName = typeof name === 'string' ? name : ''
+    let created = false
 
     const result = await runMutation(
       mutationReq(
@@ -301,41 +332,37 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
               audit: { action: 'zone.create', target: null, result: 'failed' as const },
               html: '<div class="error">账号无效</div>',
             })
-          : applyCreate(ctx, req, { rowId: accountId, accountId: accountCfId }, zoneName),
+          : applyCreate(ctx, req, { rowId: accountId, accountId: accountCfId }, zoneName).then(outcome => {
+              created = outcome.audit.result === 'ok'
+              return outcome
+            }),
     )
-    return renderPage(c, result.html)
+    if (result.status === 'ok' && created) return c.redirect(resourceUrl(zoneManifest.prefix, { accountId: accountId! }))
+    return renderNewPage(c, result.html, { name: zoneName }, accountCfId === '' ? undefined : accountId ?? undefined)
   })
 
-  app.on(ZONE_ROUTES.pause.method, ZONE_ROUTES.pause.path, async (c) => {
-    const zoneId = c.req.param('id')!
-    const form = await c.req.formData().catch(() => null)
-    const confirmToken = form?.get('confirm_token')
-    const account = await accountOfZone(zoneId, form?.get('account'))
-    const result = await runMutation(
-      // 期望值同样取自 HttpOnly Cookie（双提交）：跨站伪造的表单带不出它。
-      mutationReq(
-        c,
-        typeof confirmToken === 'string' ? confirmToken : undefined,
-        readConfirmCookie(c, c.get('confirmationToken')),
-        account?.accountId ?? null,
-      ),
-      (ctx, req) =>
-        account === null
-          ? Promise.resolve({
-              statements: [],
-              audit: { action: 'zone.pause' as const, target: zoneId, result: 'failed' as const },
-              html: '<div class="error">zone 不存在</div>',
-            })
-          : applyChange('zone.pause', zoneId, account)(ctx, req),
-    )
-    return renderPage(c, result.html)
-  })
+  for (const [route, action] of [[ZONE_ROUTES.pause, 'zone.pause'], [ZONE_ROUTES.resume, 'zone.resume']] as const) {
+    app.on(route.method, route.path, async c => {
+      const zoneId = c.req.param('id')!
+      const form = await c.req.formData().catch(() => null)
+      const confirmToken = form?.get('confirm_token')
+      const account = await accountOfZone(zoneId, submittedAccountId(form?.get('account'), c.req.query('account')))
+      const result = await runMutation(
+        mutationReq(c, typeof confirmToken === 'string' ? confirmToken : undefined,
+          readConfirmCookie(c, c.get('confirmationToken')), account?.accountId ?? null),
+        (ctx, req) => account === null
+          ? Promise.resolve({ statements: [], audit: { action, target: zoneId, result: 'failed' as const }, html: '<div class="error">zone 不存在</div>' })
+          : applyChange(action, zoneId, account)(ctx, req),
+      )
+      return renderPage(c, result.html, account?.rowId)
+    })
+  }
 
   app.on(ZONE_ROUTES.delete.method, ZONE_ROUTES.delete.path, async (c) => {
     const zoneId = c.req.param('id')!
     const form = await c.req.formData().catch(() => null)
     const confirmToken = form?.get('confirm_token')
-    const account = await accountOfZone(zoneId, form?.get('account'))
+    const account = await accountOfZone(zoneId, submittedAccountId(form?.get('account'), c.req.query('account')))
     const result = await runMutation(
       mutationReq(
         c,
@@ -343,23 +370,38 @@ export function zoneRoutes(options: ZoneRouteOptions): Hono<{ Bindings: Env; Var
         readConfirmCookie(c, c.get('confirmationToken')),
         account?.accountId ?? null,
       ),
-      (ctx, req) =>
-        account === null
-          ? Promise.resolve({
-              statements: [],
-              audit: { action: 'zone.delete' as const, target: zoneId, result: 'failed' as const },
-              html: '<div class="error">zone 不存在</div>',
-            })
-          : applyChange('zone.delete', zoneId, account)(ctx, req),
+      async (ctx, req) => {
+        if (account === null) return {
+          statements: [], audit: { action: 'zone.delete', target: zoneId, result: 'failed' as const },
+          html: '<div class="error">zone 不存在</div>',
+        }
+        const zone = await loadWorkspaceZone(db, account.rowId, zoneId)
+        const confirmName = form?.get('confirm_name')
+        if (typeof confirmName !== 'string' || confirmName.trim() !== zone.name) return {
+          statements: [], audit: { action: 'zone.delete', target: zoneId, result: 'failed' as const },
+          html: '<div class="error">名称确认不匹配，未删除</div>',
+        }
+        return applyChange('zone.delete', zoneId, account)(ctx, req)
+      },
     )
-    return renderPage(c, result.html)
+    return renderPage(c, result.html, account?.rowId)
   })
 
   app.on(ZONE_ROUTES.sync.method, ZONE_ROUTES.sync.path, async (c) => {
-    const state = await scheduleSync(c.executionCtx)
-    if (state === 'budget_insufficient') return c.html('<div class="notice">同步预算不足，请稍后重试</div>')
-    if (state === 'busy') return c.html('<div class="notice">同步进行中</div>')
-    return renderPage(c, '<div class="notice">已排队</div>')
+    const form = await c.req.formData().catch(() => null)
+    const urlAccount = c.req.query('account') || undefined
+    const submitted = form?.get('account') || urlAccount
+    const accountId = submittedAccountId(submitted, urlAccount) ?? undefined
+    if (submitted && accountId === undefined) throw new WorkspaceContextError()
+    const scope = { accountId }
+    const state = await scheduleSync(c.executionCtx, scope)
+    if (state === 'budget_insufficient') return c.html(publicPage('同步暂不可用', `<p class="notice">同步预算不足，请稍后重试</p><a class="btn" href="${escapeHtml(resourceUrl(zoneManifest.prefix, scope))}">返回资源页</a>`))
+    if (state === 'busy') return renderPage(c, '<div class="notice">同步进行中</div>', accountId)
+    if (state === 'deferred') {
+      const active = await readActiveSyncRun(db, ZONE_SYNC_TASK_ID, scope)
+      return renderPage(c, `<div class="notice">同步等待重试，下次可执行：${escapeHtml(active?.next_attempt_at ?? '请稍后重试')}</div>`, accountId)
+    }
+    return renderPage(c, '<div class="notice">已排队</div>', accountId)
   })
 
 

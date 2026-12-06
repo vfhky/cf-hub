@@ -24,6 +24,8 @@
   },
   "scripts": {
     "dev": "wrangler dev",
+    "build": "wrangler deploy --dry-run --outdir=dist",
+    "test:browser": "node scripts/acceptance.mjs",
     "setup": "node scripts/setup.mjs",
     "deploy": "node scripts/setup.mjs",
     "typecheck": "npm run cf-typegen && tsc --noEmit -p tsconfig.json && tsc --noEmit -p test/tsconfig.json",

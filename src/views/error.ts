@@ -11,6 +11,7 @@
  */
 
 import { escapeHtml } from './html'
+import { publicPage } from './layout'
 
 export interface ErrorPageOptions {
   /** 卡片主标题。 */
@@ -25,25 +26,8 @@ export interface ErrorPageOptions {
 export function errorPage(options: ErrorPageOptions): string {
   const hintBlock =
     options.hint === undefined ? '' : `<p class="hint">${escapeHtml(options.hint)}</p>`
-  return `<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark light">
-<meta name="robots" content="noindex,nofollow">
-<title>${escapeHtml(options.title)} · cf-hub</title>
-<link rel="stylesheet" href="/assets/app.css">
-</head>
-<body>
-<main class="card">
-<div class="brand"><span class="mark" aria-hidden="true"></span><span class="brand-name">cf-hub</span></div>
-<p class="eyebrow">Failed</p>
+  return publicPage(options.title, `<p class="eyebrow">Failed</p>
 <h1>${escapeHtml(options.title)}</h1>
 <p class="error" role="alert">${escapeHtml(options.message)}</p>
-${hintBlock}
-</main>
-</body>
-</html>
-`
+${hintBlock}`)
 }

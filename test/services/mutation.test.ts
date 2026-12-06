@@ -14,7 +14,9 @@
  * 语义（`batch` 中途失败则整体回滚），故"CF 成功但 D1 失败"测的是**行为**而非
  * mock 调用次数。生产路径是 `env.DB`（Miniflare 真 D1）。
  */
-import { describe, it, expect, beforeEach, vi } from 'vitest'
+import { describe, it, expect, beforeEach, vi, inject } from 'vitest'
+import { env, applyD1Migrations } from 'cloudflare:test'
+import { getCacheVersion } from '../../src/services/cache-identity'
 import { createMemoryDb, type MemoryDb } from '../helpers/memory-db'
 import { exec, query } from '../../src/db/client'
 import {
@@ -412,6 +414,46 @@ describe('writeAudit 原语', () => {
     expect(redact('cf-token-plaintext')).toBe('cf-token-plaintext')
     expect(redact('__Host-cfhub=payload.sig')).toBe('__Host-cfhub=payload.sig')
     expect(redact('Bearer abc.def.ghi')).toBe('Bearer abc.def.ghi')
+  })
+})
+
+describe('真实D1：变更、审计和缓存版本同事务', () => {
+  const migrations = inject('migrations')
+  const scope = { target: 'zone' as const, accountId: 'fixture-account' }
+  beforeEach(async () => {
+    await applyD1Migrations(env.DB, migrations)
+    await exec(env.DB, 'DELETE FROM accounts')
+    await exec(env.DB, 'DELETE FROM audit')
+    await exec(env.DB, `INSERT INTO accounts (id, name, cf_account_id, token_cipher, nonce)
+      VALUES ('fixture-account', 'fixture', 'fixture-cf-account', 'fixture-cipher', 'fixture-nonce')`)
+  })
+  const realReq = () => req({ db: env.DB, account: 'different-audit-identity' })
+  const create = async () => ({
+    statements: [env.DB.prepare(`INSERT INTO zones (account_id, zone_id, name, status)
+      VALUES ('fixture-account', 'fixture-zone', 'example.test', 'active')`)],
+    cacheScopes: [scope], audit: { action: 'zone.create', target: 'fixture-zone', result: 'ok' as const }, html: 'ok',
+  })
+  it('成功按显式缓存作用域递增，不根据 audit.account 推断', async () => {
+    expect((await runMutation(realReq(), create)).status).toBe('ok')
+    expect(await getCacheVersion(env.DB, scope)).toBe(1)
+    expect(await query(env.DB, 'SELECT result FROM audit')).toEqual([{ result: 'ok' }])
+  })
+  it('failed_mutation_does_not_increment：上游失败不递增已有版本', async () => {
+    await runMutation(realReq(), create)
+    await runMutation(realReq(), async () => ({ statements: [], cacheScopes: [scope],
+      audit: { action: 'zone.pause', target: 'fixture-zone', result: 'failed' }, html: 'failed' }))
+    expect(await getCacheVersion(env.DB, scope)).toBe(1)
+  })
+  it('本地SQL失败回滚资源、成功审计和版本，只留失败审计', async () => {
+    await runMutation(realReq(), create)
+    const result = await runMutation(realReq(), async () => ({
+      statements: [env.DB.prepare("UPDATE zones SET name = 'changed.example.test'"), env.DB.prepare("SELECT json('invalid mutation fixture')")],
+      cacheScopes: [scope], audit: { action: 'zone.pause', target: 'fixture-zone', result: 'ok' }, html: 'ok',
+    }))
+    expect(result.status).toBe('failed')
+    expect(await getCacheVersion(env.DB, scope)).toBe(1)
+    expect(await query(env.DB, 'SELECT name FROM zones')).toEqual([{ name: 'example.test' }])
+    expect(await query(env.DB, 'SELECT result FROM audit ORDER BY rowid')).toEqual([{ result: 'ok' }, { result: 'failed' }])
   })
 })
 

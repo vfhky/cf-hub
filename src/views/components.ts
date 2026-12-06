@@ -1,0 +1,40 @@
+/** 安全SSR原语；content/html仅接收服务端构造的片段，动态文案统一转义。 */
+import { escapeHtml } from './html'
+import type { Page } from '../services/workspace'
+
+export function icon(name: string): string {
+  const paths: Record<string, string> = {
+    grid: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
+    users: '<circle cx="9" cy="8" r="3"/><path d="M3 21v-3a6 6 0 0 1 12 0v3M16 5a3 3 0 0 1 0 6M21 21v-3a6 6 0 0 0-3-5"/>',
+    globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a18 18 0 0 1 0 18 18 18 0 0 1 0-18"/>',
+    workflow: '<rect x="3" y="3" width="6" height="6" rx="1"/><rect x="15" y="15" width="6" height="6" rx="1"/><path d="M9 6h9v9M6 9v9h9"/>',
+    refresh: '<path d="M20 7a9 9 0 0 0-15-2L2 8m0-5v5h5M4 17a9 9 0 0 0 15 2l3-3m0 5v-5h-5"/>',
+    list: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
+  }
+  return `<svg class="icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">${paths[name] ?? paths.list}</svg>`
+}
+export function statusBadge(label: string, kind: 'neutral' | 'ok' | 'warning' | 'danger' = 'neutral'): string {
+  const symbol = { neutral: '·', ok: '✓', warning: '!', danger: '×' }[kind]
+  return `<span class="status status-${kind}"><span aria-hidden="true">${symbol}</span>${escapeHtml(label)}</span>`
+}
+export function emptyState(title: string, hint: string, actionHtml = ''): string {
+  return `<div class="empty-state"><h2>${escapeHtml(title)}</h2><p class="muted">${escapeHtml(hint)}</p>${actionHtml}</div>`
+}
+export function panel(title: string, content: string, meta = ''): string {
+  return `<section class="panel"><div class="panel-head"><h2>${escapeHtml(title)}</h2><span class="meta">${escapeHtml(meta)}</span></div>${content}</section>`
+}
+export function field(label: string, name: string, value = '', type = 'text', required = false): string {
+  return `<div class="field"><label for="${escapeHtml(name)}">${escapeHtml(label)}</label><input id="${escapeHtml(name)}" name="${escapeHtml(name)}" type="${escapeHtml(type)}" value="${escapeHtml(value)}"${required ? ' required' : ''}></div>`
+}
+export function accountField(accounts: { id: string; name: string }[], accountId?: string): string {
+  return `<div class="field"><label for="account">账号</label><select id="account" name="account" required><option value="">请选择账号</option>
+    ${accounts.map(account => `<option value="${escapeHtml(account.id)}"${account.id === accountId ? ' selected' : ''}>${escapeHtml(account.name)}</option>`).join('')}</select></div>`
+}
+export function confirmationField(token: string): string {
+  return `<input type="hidden" name="confirm_token" value="${escapeHtml(token)}">`
+}
+export function pagination(page: Page<unknown>, url: (page: number) => string): string {
+  return `<nav class="pagination" aria-label="分页"><span>第 ${page.page} / ${Math.max(1, Math.ceil(page.total / page.pageSize))} 页 · 共 ${page.total} 条</span>
+    ${page.page > 1 ? `<a class="btn" href="${escapeHtml(url(page.page - 1))}">上一页</a>` : ''}
+    ${page.page * page.pageSize < page.total ? `<a class="btn" href="${escapeHtml(url(page.page + 1))}">下一页</a>` : ''}</nav>`
+}

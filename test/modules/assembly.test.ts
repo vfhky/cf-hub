@@ -6,6 +6,7 @@ import type { Env, Variables } from '../../src/index'
 import * as database from '../../src/db/client'
 import { exec, query } from '../../src/db/client'
 import { zoneManifest } from '../../src/modules/zone/manifest'
+import { workersDomainManifest } from '../../src/modules/workers-domain/manifest'
 import { createZoneSync } from '../../src/modules/zone/sync'
 import { createWorkerDomainSync } from '../../src/modules/workers-domain/sync'
 import { createModuleSyncDeps } from '../../src/services/module-deps'
@@ -123,6 +124,23 @@ describe('统一模块装配与真实能力边界', () => {
       expect(results.map(result => result.status)).toEqual(['ok', 'ok'])
       expect(await query(env.DB, `SELECT ${column} AS resource FROM ${table}`)).toEqual([{ resource: 'first' }])
       expect(await query(secondDb, `SELECT ${column} AS resource FROM ${table}`)).toEqual([{ resource: 'second' }])
+    } finally { fetcher.mockRestore() }
+  })
+  it.each([zoneManifest, workersDomainManifest])('$id 手动退避响应显示实际截止时间，不冒称已排队', async manifest => {
+    const deadline = new Date(Date.now() + 60_000).toISOString()
+    await exec(env.DB, `INSERT INTO sync_runs (id, task, status, cursor, next_attempt_at)
+      VALUES ('waiting', ?, 'partial', '0', ?)`, manifest.sync!.taskId, deadline)
+    const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ success: true, result: [] }))
+    try {
+      const response = await worker.fetch(request(`${manifest.prefix}/sync`, 'POST'), env, createExecutionContext())
+      const html = await response.text()
+      expect(response.status).toBe(200)
+      expect(html).toContain('下次可执行')
+      expect(html).toContain(deadline)
+      expect(html).not.toContain('已排队')
+      expect(fetcher).not.toHaveBeenCalled()
+      expect(await query(env.DB, 'SELECT id FROM sync_runs')).toEqual([{ id: 'waiting' }])
+      expect(await query(env.DB, 'SELECT name FROM sync_locks')).toHaveLength(0)
     } finally { fetcher.mockRestore() }
   })
   it('dashboard所有读取受同一D1预算约束，不能绕原始env.DB多读一次', async () => {

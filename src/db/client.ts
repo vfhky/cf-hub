@@ -15,7 +15,7 @@ export interface ReadPrepareDb {
   prepare(sql: string): SqlStatement
 }
 
-function statement(sql: string, args: SqlValue[] = []): SqlStatement {
+export function statement(sql: string, args: SqlValue[] = []): SqlStatement {
   return Object.freeze({ kind: 'sql-statement' as const, sql, bindings: Object.freeze(args), bind: (...values: SqlValue[]) => statement(sql, values) })
 }
 

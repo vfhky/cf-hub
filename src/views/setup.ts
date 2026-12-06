@@ -12,6 +12,7 @@
  */
 
 import { escapeHtml } from './html'
+import { publicPage } from './layout'
 
 export interface SetupPageOptions {
   /** 错误提示（固定串，由路由决定，不含用户输入）；无错则不渲染。 */
@@ -25,20 +26,7 @@ export function setupPage(options: SetupPageOptions = {}): string {
       ? ''
       : `<p class="error" role="alert">${escapeHtml(options.error)}</p>`
 
-  return `<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark light">
-<meta name="robots" content="noindex,nofollow">
-<title>首次配置 · cf-hub</title>
-<link rel="stylesheet" href="/assets/app.css">
-</head>
-<body>
-<main class="card">
-<div class="brand"><span class="mark" aria-hidden="true"></span><span class="brand-name">cf-hub</span></div>
-<p class="eyebrow">First run</p>
+  return publicPage('首次配置', `<p class="eyebrow">First run</p>
 <h1>创建管理员账号</h1>
 <p class="lede">首次部署需要设置管理员凭据，完成后即可用 <code>/login</code> 登录。</p>
 ${errorBlock}
@@ -57,9 +45,5 @@ ${errorBlock}
 </div>
 <button class="btn btn-primary" type="submit">创建管理员</button>
 </form>
-<p class="hint">凭据只写入本 Worker 的 D1，不会出现在仓库或日志里。</p>
-</main>
-</body>
-</html>
-`
+<p class="hint">凭据只写入本 Worker 的 D1，不会出现在仓库或日志里。</p>`)
 }

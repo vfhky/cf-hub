@@ -31,6 +31,7 @@ import { runSync } from '../../src/sync/runner'
 import { zoneManifest, ZONE_SYNC_TASK_ID } from '../../src/modules/zone/manifest'
 import { createZoneSync } from '../../src/modules/zone/sync'
 import { createModuleSyncDeps } from '../../src/services/module-deps'
+import { getCacheVersion } from '../../src/services/cache-identity'
 import { MODULE_REGISTRY, getModule } from '../../src/modules/registry'
 import { CfError } from '../../src/integrations/cf/errors'
 import { CF_API_BASE } from '../../src/integrations/cf/client'
@@ -292,8 +293,12 @@ describe('zone manifest：声明与注册（spec §8、C5）', () => {
     expect(zoneManifest.requiresScopes).toContain('Zone:Write')
     expect(zoneManifest.routes.map((r) => `${r.method} ${r.path}`)).toEqual([
       'GET /',
+      'GET /new',
+      'GET /:id',
       'POST /',
       'POST /:id/pause',
+      'POST /:id/resume',
+      'GET /:id/delete-confirm',
       'POST /:id/delete',
       'POST /sync',
     ])
@@ -373,9 +378,10 @@ describe('POST /zones：建 zone 走 MutationService（spec §9、A3）', () => 
       '/zones',
       new URLSearchParams({ name: 'new.example.com', account: ACCT_A, confirm_token: createForm.token }),
     )
-    const body = await res.text()
-    expect(res.status).toBe(200)
-    // 写成功后**原地重渲染列表**（完整页面 + 样式表），不是一行字的结果页。
+    expect(res.status).toBe(302)
+    expect(res.headers.get('location')).toBe(`/zones?account=${ACCT_A}`)
+    const body = await (await get(res.headers.get('location')!, { auth: true })).text()
+    // 成功后进入实际账号列表，仍验证完整页面与分配的NS。
     expect(body).toContain('<!doctype html>')
     expect(body).toContain('href="/assets/app.css"')
     // 建 Zone 不做激活状态机：只把 CF 分配的 NS 显示出来（spec §2）。
@@ -445,7 +451,7 @@ describe('POST /zones：建 zone 走 MutationService（spec §9、A3）', () => 
     expect(await zoneRows()).toHaveLength(2)
     const acct = await accountRow(ACCT_A)
     expect(acct?.scopes).toContain('missing:Zone:Write')
-    expect(acct?.scopes_probed_at).not.toBeNull()
+    expect(acct?.scopes_probed_at).toBeNull()
   })
 
   it('建 zone 成功 → 清除该账号的 missing 标记（spec §8 首次成功即清除）', async () => {
@@ -464,7 +470,9 @@ describe('POST /zones：建 zone 走 MutationService（spec §9、A3）', () => 
       '/zones',
       new URLSearchParams({ name: 'new.example.com', account: ACCT_A, confirm_token: createForm.token }),
     )
-    expect(res.status).toBe(200)
+    expect(res.status).toBe(302)
+    expect(res.headers.get('location')).toBe(`/zones?account=${ACCT_A}`)
+    expect(await getCacheVersion(env.DB, { target: 'zone', accountId: ACCT_A })).toBe(1)
     const acct = await accountRow(ACCT_A)
     expect(acct?.scopes).toBeNull()
     expect(acct?.scopes_probed_at).not.toBeNull()
@@ -583,7 +591,7 @@ describe('POST /zones/:id/pause 与 /delete：改与删（spec §2、§9）', ()
     createForm = await rowConfirm('a.example.com')
     await postWithFormCookie(
       '/zones/zone_a/delete',
-      new URLSearchParams({ account: ACCT_A, confirm_token: createForm.token }),
+      new URLSearchParams({ account: ACCT_A, confirm_token: createForm.token, confirm_name: 'a.example.com' }),
     )
     expect(String(fetchMock.mock.calls[0]![0])).toBe(`${CF_API_BASE}/zones/zone_a`)
     expect(String(fetchMock.mock.calls[0]![0])).not.toContain(ROW_A)
@@ -603,7 +611,7 @@ describe('POST /zones/:id/pause 与 /delete：改与删（spec §2、§9）', ()
     createForm = await rowConfirm('a.example.com')
     const res = await postWithFormCookie(
       '/zones/zone_a/delete',
-      new URLSearchParams({ account: ACCT_A, confirm_token: createForm.token }),
+      new URLSearchParams({ account: ACCT_A, confirm_token: createForm.token, confirm_name: 'a.example.com' }),
     )
     expect(res.status).toBe(200)
     expect((await zoneRows()).map((r) => r.zone_id)).not.toContain('zone_a')
@@ -628,7 +636,8 @@ describe('Zone 资源身份边界', () => {
     const before = await query(env.DB, 'SELECT * FROM zones')
     nextCfResponse = () => jsonResponse({ success: true, result })
     createForm = await rowConfirm('a.example.com')
-    await postWithFormCookie(`/zones/zone_a/${action}`, new URLSearchParams({ account: ACCT_A, confirm_token: createForm.token }))
+    await postWithFormCookie(`/zones/zone_a/${action}`, new URLSearchParams({ account: ACCT_A, confirm_token: createForm.token, confirm_name: 'a.example.com' }))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(await query(env.DB, 'SELECT * FROM zones')).toEqual(before)
     expect((await auditRows()).filter(row => row.result === 'ok')).toHaveLength(0)
   })
@@ -646,7 +655,7 @@ describe('Zone 资源身份边界', () => {
     await exec(env.DB, 'INSERT INTO zones (account_id, zone_id, name, status) VALUES (?, ?, ?, ?)', ACCT_B, 'zone_a', 'duplicate.example.com', 'active')
     nextCfResponse = () => jsonResponse({ success: true, result: { id: 'zone_a' } })
     createForm = await rowConfirm('duplicate.example.com')
-    await postWithFormCookie('/zones/zone_a/delete', new URLSearchParams({ account: ACCT_B, confirm_token: createForm.token }))
+    await postWithFormCookie('/zones/zone_a/delete', new URLSearchParams({ account: ACCT_B, confirm_token: createForm.token, confirm_name: 'duplicate.example.com' }))
     const rows = (await zoneRows()).filter(row => row.zone_id === 'zone_a')
     expect(rows).toHaveLength(1)
     expect(rows[0]?.account_id).toBe(ACCT_A)
@@ -721,10 +730,19 @@ describe('syncZones：同步任务（spec §8、§10）', () => {
     expect((await syncAccount(ACCT_A)).status).toBe('failed')
     const acct = await accountRow(ACCT_A)
     expect(acct?.scopes).toContain('missing:Zone:Read')
-    expect(acct?.scopes_probed_at).not.toBeNull()
+    expect(acct?.scopes_probed_at).toBeNull()
     // 缺权限的账号不改 zones：synced_at 仍是预置值（不是本轮同步时间）。
     const before = syncedAtA
     expect((await zoneRows()).find((r) => r.zone_id === 'zone_a')?.synced_at).toBe(before)
+  })
+
+  it('限流状态从 D1 显示到页面，不触发额外 CF 请求', async () => {
+    nextCfResponse = () => jsonResponse({ success: false, errors: [] }, 429)
+    expect((await syncAccount(ACCT_A)).status).toBe('partial')
+    fetchMock.mockClear()
+    const res = await get('/zones', { auth: true })
+    expect(await res.text()).toContain('读取：请求限流')
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 
   it('已标记写权限失败后，读成功不清除写失败', async () => {
@@ -775,7 +793,7 @@ describe('syncZones：同步任务（spec §8、§10）', () => {
       new Date().toISOString(),
     )
     const { runScheduled } = await import('../../src/index')
-    await runScheduled(env, fakeCtx())
+    await runScheduled({ ...env, D1_QUERY_BUDGET: '100' }, fakeCtx())
     const rows = await query<{ id: string; status: string }>(
       env.DB,
       'SELECT id, status FROM sync_runs WHERE id = ?',
@@ -800,7 +818,7 @@ describe('syncZones：同步任务（spec §8、§10）', () => {
       new Date().toISOString(),
     )
     const { runScheduled } = await import('../../src/index')
-    await runScheduled(env, fakeCtx())
+    await runScheduled({ ...env, D1_QUERY_BUDGET: '100' }, fakeCtx())
     const rows = await query<{ id: string; status: string }>(
       env.DB,
       'SELECT id, status FROM sync_runs WHERE id = ?',
@@ -952,11 +970,9 @@ function jsonResponse(payload: unknown, status = 200): Response {
 
 /** 从页面的建 zone 表单里取二次确认 token 与配套 Cookie（真实用户路径）。 */
 async function confirmToken(_name: string): Promise<{ token: string; cookie: string }> {
-  const res = await get('/zones', { auth: true })
+  const res = await get('/zones/new', { auth: true })
   const html = await res.text()
-  // 建 Zone 表单的 token 在 action="/zones" 的表单里；页面另有每行暂停/删除的
-  // 表单，故这里锚定建表单，避免取错。
-  const createFormHtml = /<form method="post" action="\/zones">([\s\S]*?)<\/form>/.exec(html)?.[1] ?? ''
+  const createFormHtml = /<form method="post" action="\/zones"[^>]*>([\s\S]*?)<\/form>/.exec(html)?.[1] ?? ''
   const match = /name="confirm_token" value="([^"]+)"/.exec(createFormHtml)
   const setCookie = res.headers.get('set-cookie') ?? ''
   const cookieMatch = /cfhub-confirm=([^;]+)/.exec(setCookie)

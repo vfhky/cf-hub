@@ -5,7 +5,7 @@
  *
  *   二次确认 token 校验 → 模块执行 CF 调用 → D1 事务写变更+审计 → 失效缓存 → 返回 HTML 片段
  *
- * 业务写操作经本管线提交；模块仍持有 D1 绑定，类型并不构成防绕过的安全沙箱。
+ * 模块仅持只读与纯语句描述能力；真实 D1 提交由本服务统一执行。
  * 初始化、会话、限流和缓存同步遵循各自服务契约，不是用户业务变更。
  * 审计与 CF 不具备跨系统事务一致性（见下）。
  *
@@ -38,6 +38,8 @@
 import { auditInsertStatement, writeAudit, type AuditEntry } from './audit'
 import { escapeHtml } from '../views/html'
 import { compareConfirmToken } from './confirmation'
+import { compileStatement } from '../db/client'
+import { incrementCacheVersion, type CacheScope } from './cache-identity'
 export { compareConfirmToken } from './confirmation'
 
 /** 管线结果状态。`rejected` = 二次确认没过；`failed` = 已记 `failed` 审计。 */
@@ -82,6 +84,8 @@ export interface MutationRequest {
 export interface MutationOutcome {
   /** 变更语句（与审计一起进 `db.batch`，即同一 D1 事务）。 */
   statements: D1PreparedStatement[]
+  /** 实际触及的缓存身份；仅成功业务变更在同一事务内递增版本。 */
+  cacheScopes?: CacheScope[]
   /** 审计事件（ts/jti/account/request_id 由管线补齐）。 */
   audit: {
     action: string
@@ -252,6 +256,7 @@ export async function runMutation(
   try {
     await req.db.batch([
       ...outcome.statements,
+      ...(result === 'ok' ? (outcome.cacheScopes ?? []).map(scope => compileStatement(req.db, incrementCacheVersion(scope))) : []),
       auditInsertStatement(req.db, {
         ...auditBase,
         action: outcome.audit.action,

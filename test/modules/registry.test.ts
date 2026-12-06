@@ -47,7 +47,9 @@ describe('模块契约：ModuleManifest / RouteDef / SyncTaskDef', () => {
   it('manifest 完整 JSON 往返，不丢弃 handler 或同步函数', () => {
     for (const { manifest } of MODULE_REGISTRY) {
       expect(JSON.parse(JSON.stringify(manifest))).toEqual(manifest)
-      expect('sync' in manifest).toBe(false)
+      expect(typeof manifest.sync).toBe('object')
+      expect(manifest.sync?.taskId).not.toBe('')
+      expect(['account', 'zone']).toContain(manifest.sync?.scope)
       for (const route of manifest.routes) expect('handler' in route).toBe(false)
     }
   })

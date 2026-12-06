@@ -19,14 +19,19 @@ import { pruneLoginFailures } from './auth/rate-limit'
 import { logoutRoute } from './auth/logout'
 import { setupRoute, setupNamespaceGate } from './setup/routes'
 import { APP_CSS } from './views/styles'
+import { APP_JS } from './views/assets'
+import { CORE_NAVIGATION, buildNavigation } from './views/navigation'
+import { overviewPage } from './views/overview'
+import { loadWorkspaceAccounts, listWorkspaceAccounts, loadOverviewTotals, readWorkspaceOperations, listSyncRuns, listAudit, parsePage, WorkspaceContextError } from './services/workspace'
+import { syncRunsPage, auditPage } from './views/history'
+import { basicWorkspaceContext } from './views/layout'
 import { accountsRoutes } from './accounts/routes'
 import { errorPage } from './views/error'
 import { getEncKey, getSessionSecret } from './services/secrets'
 import { getMeta, isSetupComplete, META_KEYS } from './services/meta'
 import { Budget, BudgetError } from './services/budget'
 import { withD1Budget } from './services/d1-budget'
-import { runSync } from './sync/runner'
-import { query } from './db/client'
+import { runScheduledTasks } from './sync/scheduler'
 import { MODULE_REGISTRY } from './modules/registry'
 import type { ModuleDefinition } from './modules/types'
 import { createModuleSyncDeps, createModuleRouteDeps } from './services/module-deps'
@@ -35,8 +40,6 @@ export type { Env, Variables } from './app-types'
 import { securityHeaders, withSecurityHeaders, errorRedaction } from './middleware/security'
 import { csrfProtect } from './middleware/csrf'
 import { confirmationToken, setConfirmationCookies } from './services/confirmation'
-import { renderDashboardFromRows } from './views/dashboard-view'
-import type { AccountRow, ZoneRow, WorkerDomainRow } from './services/cache-types'
 
 /** fail-closed 响应：503 + 卡片页，绝不回显任何配置值、secret 名或原因。安全头照挂。 */
 function configErrorResponse(): Response {
@@ -82,9 +85,7 @@ export async function runScheduled(
   await pruneLoginFailures(db, Math.floor(Date.now() / 1000))
   const budget = new Budget(config.SUBREQUEST_BUDGET)
   const deps = createModuleSyncDeps(db, tokenEncKey)
-  for (const definition of modules) {
-    await runSync(db, ctx, { task: definition.createSync(deps), budget, d1Budget })
-  }
+  await runScheduledTasks(db, ctx, modules, deps, budget, d1Budget)
 }
 
 export default {
@@ -124,7 +125,10 @@ export default {
     // 后的）服务端日志。刻意挂在 `onError` 而非中间件里：Hono 的 compose 会用
     // onError 的返回值覆盖中间件返回的响应（实测），挂这里才不会被盖成
     // "Internal Server Error"。
-    app.onError(errorRedaction())
+    const redactError = errorRedaction()
+    app.onError((err, c) => err instanceof WorkspaceContextError
+      ? c.html(errorPage({ title: '目标不存在', message: '目标不存在或归属不符', hint: '请重新选择账号和域名。' }), 404)
+      : redactError(err))
     app.use(async (c, next) => {
       c.set('config', config)
       await next()
@@ -154,13 +158,17 @@ export default {
       }),
     )
 
+    app.get('/assets/app.js', c => c.body(APP_JS, 200, {
+      'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'public, max-age=3600',
+    }))
+
     // 受保护路由：无有效会话 → 302 /login。登录路由（/login）是公开的，不在列表里，
     // 否则未登录 POST /login 会被拦成 302 → 重定向死循环。
     //
     // 核心路由显式保护；模块前缀来自同一注册表，在挂载模块路由前统一注册。
     // TrieRouter 的 /prefix/* 同时覆盖前缀本身及子路径，只注册一次，避免重复续期鉴权。
     const authMw = authMiddleware({ db, sessionSecret })
-    const PROTECTED_PREFIXES = [...new Set(['/dashboard', '/accounts', '/logout', ...modules.map(definition => definition.manifest.prefix)])]
+    const PROTECTED_PREFIXES = [...new Set([...CORE_NAVIGATION.map(item => item.prefix), '/logout', ...modules.map(definition => definition.manifest.prefix)])]
     for (const prefix of PROTECTED_PREFIXES) {
       app.use(`${prefix}/*`, authMw)
     }
@@ -205,21 +213,34 @@ export default {
     // 仪表盘——否则用户登录后撞 404，跨账号视图（产品全部意义）反而不可达。
     app.get('/', (c) => c.redirect('/dashboard'))
 
-    // 跨账号仪表盘（spec §1/§2）：登录后的落地页，**两个模块的数据同在一页**。
-    // 数据只读 D1（页面永不实时打 CF，spec §10）；行映射与 `/zones`、
-    // `/worker-domains` 共用 `views/dashboard-view` 的装配函数，避免三处走偏。
-    app.get('/dashboard', async (c) => {
-      const [accounts, zones, domains] = await Promise.all([
-        query<AccountRow>(db, 'SELECT id, name, cf_account_id, scopes, scopes_probed_at FROM accounts'),
-        query<ZoneRow>(db, 'SELECT account_id, zone_id, name, status, paused, assigned_ns FROM zones'),
-        query<WorkerDomainRow>(
-          db,
-          'SELECT account_id, domain, domain_id, worker_name, zone, status FROM worker_domains',
-        ),
+    // 总览只聚合D1缓存；行数量与实际调用证据不能相互代替。
+    app.get('/dashboard', async c => {
+      const accountId = c.req.query('account') || undefined
+      const [accounts, page, totals] = await Promise.all([
+        loadWorkspaceAccounts(db, accountId), listWorkspaceAccounts(db, parsePage(c.req.query('page')), accountId), loadOverviewTotals(db, accountId),
       ])
-      // 所有页面使用当前会话的稳定 token；根 Cookie 统一下发并清理旧模块路径值。
+      const states = await readWorkspaceOperations(db, page.rows.map(row => row.id), modules.map(module => module.manifest.id))
       const confirmToken = c.get('confirmationToken')
-      const response = c.html(renderDashboardFromRows({ accounts, zones, domains }, confirmToken))
+      const response = c.html(overviewPage({ accounts, accountId, confirmToken, navigation: buildNavigation(modules.map(module => module.manifest)) }, page, totals, states))
+      setConfirmationCookies(response.headers, confirmToken)
+      return response
+    })
+
+    app.get('/sync-runs', async c => {
+      const accountId = c.req.query('account') || undefined
+      const filters = { accountId, task: c.req.query('task'), status: c.req.query('status'), page: parsePage(c.req.query('page')) }
+      const [accounts, page] = await Promise.all([loadWorkspaceAccounts(db, accountId), listSyncRuns(db, filters)])
+      const confirmToken = c.get('confirmationToken')
+      const response = c.html(syncRunsPage(basicWorkspaceContext(accounts, confirmToken, accountId), page, modules.map(module => module.manifest), filters))
+      setConfirmationCookies(response.headers, confirmToken)
+      return response
+    })
+    app.get('/audit', async c => {
+      const accountId = c.req.query('account') || undefined
+      const filters = { accountId, action: c.req.query('action'), result: c.req.query('result'), page: parsePage(c.req.query('page')) }
+      const [accounts, page] = await Promise.all([loadWorkspaceAccounts(db, accountId), listAudit(db, filters)])
+      const confirmToken = c.get('confirmationToken')
+      const response = c.html(auditPage(basicWorkspaceContext(accounts, confirmToken, accountId), page, filters))
       setConfirmationCookies(response.headers, confirmToken)
       return response
     })

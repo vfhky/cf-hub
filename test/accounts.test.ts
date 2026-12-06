@@ -9,7 +9,7 @@
  * - Token 校验通过 → 写一行 accounts，密文与 nonce 落库，**明文绝不出现在库里或响应体里**（A1）。
  * - 删除账号 → 行消失；zones / worker_domains 靠外键 CASCADE 一并删除。
  * - 二次确认 token 缺失 → 拒绝（rejected），不写库。
- * - dashboard 渲染账号面板（含 CF Account ID）。
+ * - 账号管理渲染账号列表（含 CF Account ID）。
  */
 import { describe, it, expect, beforeEach, afterEach, vi, inject } from 'vitest'
 import { SELF, env, applyD1Migrations } from 'cloudflare:test'
@@ -48,10 +48,8 @@ beforeEach(async () => {
 
   const { cookie: signed } = await issueSession(env.DB, USERNAME, await getSessionSecret(env.DB))
   cookie = signed.split(';')[0]
-  // 二次确认的"期望值侧"：从**账号表单所在的页面**（/dashboard）取真实 token + 配套 Cookie。
-  // 刻意不用 /zones：账号表单不在那个前缀下，从那里取 Cookie 会掩盖
-  // 「/dashboard 不下发 cfhub-confirm」这类缺陷。
-  const page = await SELF.fetch('https://x/dashboard', { headers: { cookie } })
+  // 确认表单值与根Cookie从账号管理的实际入口一起取得。
+  const page = await SELF.fetch('https://x/accounts/new', { headers: { cookie } })
   const html = await page.text()
   confirmTokenValue = /name="confirm_token" value="([^"]+)"/.exec(html)?.[1] ?? ''
   const setCookie = page.headers.get('set-cookie') ?? ''
@@ -100,7 +98,7 @@ describe('会话绑定确认与真实表单', () => {
     expect(root).toContain('Max-Age=600')
     for (const oldPath of ['/zones', '/worker-domains']) expect(cookies.some(value => value.includes(`Path=${oldPath}`) && value.includes('Max-Age=0'))).toBe(true)
   })
-  it.each(['/dashboard', '/zones', '/worker-domains'])('实际账号删除表单全部字段直接提交：%s', async path => {
+  it.each(['/accounts'])('实际账号删除表单全部字段直接提交：%s', async path => {
     await postAccount({ name: 'acct', cf_account_id: 'cf-1', token: NEW_TOKEN })
     const id = (await accountRows())[0]!.id
     const page = await SELF.fetch(`https://x${path}`, { headers: { cookie } })
@@ -118,7 +116,7 @@ describe('会话绑定确认与真实表单', () => {
   })
   it('同一会话跨页面及重复GET不轮换确认 token，多标签页仍可提交', async () => {
     const tokens: string[] = []
-    for (const path of ['/zones', '/dashboard', '/worker-domains', '/zones']) {
+    for (const path of ['/zones', '/accounts/new', '/worker-domains', '/zones']) {
       const html = await (await SELF.fetch(`https://x${path}`, { headers: { cookie } })).text()
       tokens.push(/name="confirm_token" value="([^"]+)"/.exec(html)?.[1] ?? '')
     }
@@ -134,7 +132,7 @@ describe('会话绑定确认与真实表单', () => {
       new Date(payload.iat * 1000).toISOString(), new Date(payload.exp * 1000).toISOString(), jti)
     cookie = `__Host-cfhub=${await signSession(payload, secret)}`
     confirmTokenValue = await confirmationToken(payload, secret)
-    const renewed = await SELF.fetch('https://x/dashboard', { redirect: 'manual', headers: { cookie } })
+    const renewed = await SELF.fetch('https://x/accounts/new', { redirect: 'manual', headers: { cookie } })
     expect(renewed.status).toBe(200)
     const headers = renewed.headers.get('set-cookie') ?? ''
     const newSessionCookie = /__Host-cfhub=[^;]+/.exec(headers)?.[0] ?? ''
@@ -147,7 +145,7 @@ describe('会话绑定确认与真实表单', () => {
     expect(await stale.text()).toContain('需要二次确认')
     expect(fetch).not.toHaveBeenCalled()
     expect(await accountRows()).toHaveLength(0)
-    const refreshed = await SELF.fetch('https://x/dashboard', { headers: { cookie } })
+    const refreshed = await SELF.fetch('https://x/accounts/new', { headers: { cookie } })
     confirmTokenValue = /name="confirm_token" value="([^"]+)"/.exec(await refreshed.text())?.[1] ?? ''
     expect(confirmTokenValue).toBe(newToken)
     confirmCookie = `${cookie}; cfhub-confirm=${confirmTokenValue}`
@@ -199,7 +197,7 @@ describe('POST /accounts 添加账号', () => {
 
   it('校验通过 → 落库密文，明文与密文都不回显（A1）', async () => {
     const res = await postAccount({ name: 'acct', cf_account_id: 'cf-1', token: NEW_TOKEN })
-    // 写成功后回控制台（账号面板在页面顶部，新账号立刻可见）。
+    // 成功后回总览，新账号出现在账号概要中。
     expect(res.status).toBe(302)
     expect(res.headers.get('location')).toBe('/dashboard')
 
@@ -258,8 +256,8 @@ describe('POST /accounts 添加账号', () => {
     expect(fetch).not.toHaveBeenCalled()
   })
 
-  it('dashboard 的建账号表单必须带 confirm_token（否则永远「需要二次确认」）', async () => {
-    const res = await SELF.fetch('https://x/dashboard', { headers: { cookie } })
+  it('独立建账号表单必须带 confirm_token（否则永远「需要二次确认」）', async () => {
+    const res = await SELF.fetch('https://x/accounts/new', { headers: { cookie } })
     const html = await res.text()
     // 本用例验证字段存在；同一会话的稳定性由多标签页用例覆盖。
     const match = /name="confirm_token" value="([^"]*)"/.exec(html)
@@ -301,9 +299,9 @@ describe('POST /accounts/:id/delete 删除账号', () => {
   })
 })
 
-describe('dashboard 账号面板', () => {
-  it('GET /dashboard 下发 cfhub-confirm Cookie（账号表单的双提交期望值侧）', async () => {
-    const res = await SELF.fetch('https://x/dashboard', { headers: { cookie } })
+describe('账号管理页面', () => {
+  it('GET /accounts 下发 cfhub-confirm Cookie（账号表单的双提交期望值侧）', async () => {
+    const res = await SELF.fetch('https://x/accounts', { headers: { cookie } })
     expect(res.status).toBe(200)
     const setCookie = res.headers.get('set-cookie') ?? ''
     expect(setCookie).toContain('cfhub-confirm=')
@@ -311,13 +309,13 @@ describe('dashboard 账号面板', () => {
   })
 
   it('渲染账号面板与 CF Account ID；无账号时给引导', async () => {
-    const empty = await SELF.fetch('https://x/dashboard', { headers: { cookie } })
+    const empty = await SELF.fetch('https://x/accounts', { headers: { cookie } })
     const emptyHtml = await empty.text()
     expect(emptyHtml).toContain('Cloudflare 账号')
     expect(emptyHtml).toContain('还没有账号')
 
     await postAccount({ name: 'acct', cf_account_id: 'cf-1', token: NEW_TOKEN })
-    const res = await SELF.fetch('https://x/dashboard', { headers: { cookie } })
+    const res = await SELF.fetch('https://x/accounts', { headers: { cookie } })
     const html = await res.text()
     expect(html).toContain('cf-1')
     expect(html).not.toContain(NEW_TOKEN)

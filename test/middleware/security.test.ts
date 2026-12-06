@@ -140,9 +140,9 @@ function post(
 
 /** 从渲染出的建 Zone 表单里取 token 与配套 Cookie（真实用户路径）。 */
 async function confirmToken(): Promise<{ token: string; cookie: string }> {
-  const res = await get('/zones')
+  const res = await get('/zones/new')
   const html = await res.text()
-  const createFormHtml = /<form method="post" action="\/zones">([\s\S]*?)<\/form>/.exec(html)?.[1] ?? ''
+  const createFormHtml = /<form method="post" action="\/zones"[^>]*>([\s\S]*?)<\/form>/.exec(html)?.[1] ?? ''
   const match = /name="confirm_token" value="([^"]+)"/.exec(createFormHtml)
   const setCookie = res.headers.get('set-cookie') ?? ''
   const cookieMatch = /cfhub-confirm=([^;]+)/.exec(setCookie)
@@ -411,8 +411,10 @@ describe('Origin 校验：跨站变更请求被拒（spec §7.5）', () => {
       new URLSearchParams({ name: 'new.example.com', account: ACCT_A, confirm_token: createForm.token }),
       { formCookie: true },
     )
-    expect(res.status).toBe(200)
-    expect(await res.text()).toContain('已创建')
+    expect(res.status).toBe(302)
+    expect(res.headers.get('location')).toBe(`/zones?account=${ACCT_A}`)
+    expect(await (await get(res.headers.get('location')!)).text()).toContain('new.example.com')
+    expect(await query(env.DB, "SELECT zone_id FROM zones WHERE zone_id = 'zone_new'")).toHaveLength(1)
   })
 
   it('同源但双提交 token 缺失 → 拒绝（Origin 过了不等于 CSRF 过了）', async () => {

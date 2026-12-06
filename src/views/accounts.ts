@@ -10,6 +10,12 @@
  */
 
 import { escapeHtml } from './html'
+import { basicWorkspaceContext, workspacePage, resourceUrl, type WorkspaceContext } from './layout'
+import { pagination } from './components'
+import type { Page, AccountOverview } from '../services/workspace'
+import type { OperationState } from '../services/operation-state'
+import { accountOperationNote } from './operation-note'
+import { panel, statusBadge } from './components'
 import { CF_SCOPES } from '../integrations/cf/scopes'
 
 /** 账号面板要渲染的一行（**不含密文/nonce**）。 */
@@ -21,7 +27,7 @@ export interface AccountRowView {
 }
 
 /** 建账号表单（失败时带固定错误串；不含用户输入）。 */
-export function accountsFormHtml(error?: string, confirmToken?: string): string {
+export function accountsFormHtml(error?: string, confirmToken?: string, values: { name?: string; cfAccountId?: string } = {}): string {
   const errorBlock = error === undefined ? '' : `<p class="error" role="alert">${escapeHtml(error)}</p>`
   // 二次确认 token（双提交的"回传值"侧）：**必须有**，否则 POST 时管线拿不到
   // 回传值 → 恒判"需要二次确认"。配套 Cookie 由渲染该页的路由下发。
@@ -31,15 +37,15 @@ export function accountsFormHtml(error?: string, confirmToken?: string): string 
       : `<input type="hidden" name="confirm_token" value="${escapeHtml(confirmToken)}">`
   return `<div class="panel-body">
 ${errorBlock}
-<form method="post" action="/accounts">
+<form method="post" action="/accounts" data-mutation>
 <div class="form-grid">
 <div class="field">
 <label for="acc-name">账号名</label>
-<input id="acc-name" name="name" type="text" required>
+<input id="acc-name" name="name" type="text" value="${escapeHtml(values.name ?? '')}" required>
 </div>
 <div class="field">
 <label for="acc-cfid">CF Account ID</label>
-<input id="acc-cfid" name="cf_account_id" type="text" required>
+<input id="acc-cfid" name="cf_account_id" type="text" value="${escapeHtml(values.cfAccountId ?? '')}" required>
 </div>
 <div class="field">
 <label for="acc-token">CF API Token</label>
@@ -97,44 +103,44 @@ ${rows}
 <span class="meta">${accounts.length} 个</span>
 </div>
 ${body}
-${accountsFormHtml(error, confirmToken)}
+${error === undefined ? '' : `<p class="error" role="alert">${escapeHtml(error)}</p>`}
 </section>`
 }
 
-/**
- * 账号页（完整文档）。
- *
- * 建账号失败时用：原先直接返回 `accountsFormHtml()` 这一段裸片段，
- * 浏览器渲染出来是没有 `<html>`、没有样式表的原始内容。包成完整文档后复用全站样式。
- */
+/** 账号详情只展示聚合缓存与持久操作证据，不包含凭据。 */
+export function accountDetailPage(context: WorkspaceContext, account: AccountOverview, states: OperationState[]): string {
+  return workspacePage({ context, title: account.name, activePath: '/accounts',
+    breadcrumbs: [{ label: '账号管理', href: '/accounts' }, { label: account.name }],
+    lede: '账号凭据不展示；缓存数量不是权限验证结果。',
+    content: panel('账号概要', `<div class="panel-body"><dl><dt>CF Account ID</dt><dd>${escapeHtml(account.cf_account_id)}</dd>
+      <dt>Zone 缓存</dt><dd>${account.zoneCount}</dd><dt>Workers 自定义域</dt><dd>${account.workerDomainCount}</dd>
+      <dt>DNS 记录缓存</dt><dd>${account.dnsRecordCount}</dd></dl>
+      <p>${statusBadge(accountOperationNote(account, states) ?? '权限未验证')}</p>
+      <div class="cell-actions"><a class="btn" href="${escapeHtml(resourceUrl('/zones', context))}">管理域名</a>
+      <a class="btn" href="${escapeHtml(resourceUrl('/worker-domains', context))}">Workers 自定义域</a>
+      <a class="btn" href="${escapeHtml(resourceUrl('/sync-runs', context))}">同步任务</a></div></div>`),
+  })
+}
+
+export function accountNewPage(context: WorkspaceContext, error?: string, values: { name?: string; cfAccountId?: string } = {}): string {
+  return workspacePage({ context, title: '添加账号', activePath: '/accounts',
+    breadcrumbs: [{ label: '账号管理', href: '/accounts' }, { label: '添加账号' }],
+    content: panel('添加 Cloudflare 账号', accountsFormHtml(error, context.confirmToken, values)),
+  })
+}
+
 export function accountsPage(
   accounts: AccountRowView[],
   error?: string,
   confirmToken?: string,
+  page?: Page<unknown>,
+  context: WorkspaceContext = basicWorkspaceContext(accounts, confirmToken ?? ''),
 ): string {
-  return `<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark light">
-<meta name="robots" content="noindex,nofollow">
-<title>Cloudflare 账号 · cf-hub</title>
-<link rel="stylesheet" href="/assets/app.css">
-</head>
-<body>
-<div class="shell">
-<div class="topbar">
-<div class="brand"><span class="mark" aria-hidden="true"></span><span class="brand-name">cf-hub</span></div>
-<form method="post" action="/logout">
-<button class="btn btn-sm" type="submit">登出</button>
-</form>
-</div>
-<h1>Cloudflare 账号</h1>
-<p class="lede">添加账号后即可管理它的 Zone 与自定义域。</p>
-${accountsPanel(accounts, error, confirmToken)}
-</div>
-</body>
-</html>
-`
+  return workspacePage({ title: '账号管理', activePath: '/accounts',
+    context,
+    breadcrumbs: [{ label: '总览', href: '/dashboard' }, { label: '账号管理' }],
+    actionsHtml: `<a class="btn btn-accent" href="${escapeHtml(resourceUrl('/accounts/new', context))}">添加账号</a>`,
+    lede: '添加账号后即可管理它的 Zone 与自定义域。', content: accountsPanel(accounts, error, confirmToken)
+      + (page === undefined ? '' : pagination(page, number => resourceUrl('/accounts', context, { page: String(number) }))),
+  })
 }

@@ -28,6 +28,12 @@ describe('CF 资源响应契约', () => {
     { id: 'domain-id', hostname: 'app.example.com' }])('Domain 缺身份或 service 必须拒绝：%j', value => {
     expect(() => parseWorkerDomains(response(value))).toThrow(CfError)
   })
+  it('能力提示按模块隔离，失败标记不冒充成功验证', () => {
+    expect(capabilityNote('missing:Workers Scripts:Write', '2026-01-01T00:00:00Z', ['Zone:Read', 'Zone:Write']))
+      .not.toContain('Workers')
+    expect(capabilityNote('missing:Zone:Read', null, ['Zone:Read', 'Zone:Write']))
+      .toContain('Zone:Read')
+  })
   it('一次成功请求或空列表不能宣称全部权限正常', () => {
     expect(capabilityNote(null, '2026-01-01T00:00:00Z')).not.toContain('权限正常')
     expect(capabilityNote(null, null)).toBe('权限未验证')

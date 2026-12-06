@@ -32,6 +32,7 @@ import { runSync } from '../../src/sync/runner'
 import { workersDomainManifest, WORKER_DOMAIN_SYNC_TASK_ID } from '../../src/modules/workers-domain/manifest'
 import { createWorkerDomainSync } from '../../src/modules/workers-domain/sync'
 import { createModuleSyncDeps } from '../../src/services/module-deps'
+import { getCacheVersion } from '../../src/services/cache-identity'
 import { MODULE_REGISTRY, getModule } from '../../src/modules/registry'
 import { CfError } from '../../src/integrations/cf/errors'
 import { CF_API_BASE } from '../../src/integrations/cf/client'
@@ -310,6 +311,7 @@ describe('workers-domain manifest：声明与注册（spec §8、C5）', () => {
     expect(workersDomainManifest.requiresScopes).toContain('Workers Scripts:Write')
     expect(workersDomainManifest.routes.map((r) => `${r.method} ${r.path}`)).toEqual([
       'GET /',
+      'GET /new',
       'POST /',
       'POST /:id/delete',
       'POST /sync',
@@ -385,8 +387,9 @@ describe('POST /worker-domains：增自定义域走 MutationService（spec §9�
         confirm_token: createForm.token,
       }),
     )
-    const body = await res.text()
-    expect(res.status).toBe(200)
+    expect(res.status).toBe(302)
+    expect(res.headers.get('location')).toBe(`/worker-domains?account=${ACCT_A}`)
+    const body = await (await get(res.headers.get('location')!, { auth: true })).text()
     expect(body).toContain('new.example.com')
 
     const rows = await domainRows()
@@ -462,7 +465,7 @@ describe('POST /worker-domains：增自定义域走 MutationService（spec §9�
     expect(await domainRows()).toHaveLength(2)
     const acct = await accountRow(ACCT_A)
     expect(acct?.scopes).toContain('missing:Workers Scripts:Write')
-    expect(acct?.scopes_probed_at).not.toBeNull()
+    expect(acct?.scopes_probed_at).toBeNull()
   })
 
   it('增自定义域成功 → 清除该账号的 missing 标记（spec §8 首次成功即清除）', async () => {
@@ -487,6 +490,7 @@ describe('POST /worker-domains：增自定义域走 MutationService（spec §9�
     )
     const acct = await accountRow(ACCT_A)
     expect(acct?.scopes).toBeNull()
+    expect(await getCacheVersion(env.DB, { target: 'workers-domain', accountId: ACCT_A })).toBe(1)
     expect(acct?.scopes_probed_at).not.toBeNull()
   })
 
@@ -563,7 +567,7 @@ describe('POST /worker-domains/:id/delete：删自定义域（spec §9）', () =
 
   it('删除成功（提交行表单里渲染的 token）→ CF DELETE 后本地行消失，并记审计', async () => {
     await exec(env.DB, 'UPDATE worker_domains SET domain_id = ? WHERE account_id = ? AND domain = ?', 'cf-domain-a', ACCT_A, 'wd-a.example.com')
-    nextCfResponse = () => jsonResponse({ success: true, result: null })
+    nextCfResponse = () => jsonResponse({ success: true, result: { id: 'cf-domain-a' } })
     createForm = await rowConfirm('wd-a.example.com')
     const res = await postWithFormCookie(
       '/worker-domains/wd-a.example.com/delete',
@@ -576,7 +580,7 @@ describe('POST /worker-domains/:id/delete：删自定义域（spec §9）', () =
 
   it('删自定义域的 CF 路径用 cf_account_id（域行只存 D1 行 id，Task 15 回归）', async () => {
     await exec(env.DB, 'UPDATE worker_domains SET domain_id = ? WHERE account_id = ? AND domain = ?', 'cf-domain-a', ACCT_A, 'wd-a.example.com')
-    nextCfResponse = () => jsonResponse({ success: true, result: null })
+    nextCfResponse = () => jsonResponse({ success: true, result: { id: 'cf-domain-a' } })
     createForm = await rowConfirm('wd-a.example.com')
     await postWithFormCookie(
       '/worker-domains/wd-a.example.com/delete',
@@ -601,7 +605,7 @@ describe('Domain 资源身份边界', () => {
   it('重复 hostname 只删除表单提交的账号，CF 路径使用该行 Domain ID', async () => {
     await exec(env.DB, 'UPDATE worker_domains SET domain_id = ? WHERE account_id = ? AND domain = ?', 'cf-domain-a', ACCT_A, 'wd-a.example.com')
     await exec(env.DB, 'INSERT INTO worker_domains (account_id, domain, domain_id, worker_name, status) VALUES (?, ?, ?, ?, ?)', ACCT_B, 'wd-a.example.com', 'cf-domain-b', 'worker-b', 'enabled')
-    nextCfResponse = () => jsonResponse({ success: true, result: null })
+    nextCfResponse = () => jsonResponse({ success: true, result: { id: 'cf-domain-b' } })
     createForm = await rowConfirm('wd-a.example.com')
     await postWithFormCookie('/worker-domains/wd-a.example.com/delete', new URLSearchParams({ account: ACCT_B, confirm_token: createForm.token }))
     const rows = (await domainRows()).filter(row => row.domain === 'wd-a.example.com')
@@ -610,7 +614,7 @@ describe('Domain 资源身份边界', () => {
     expect(String(fetchMock.mock.calls[0]?.[0])).toBe(`${CF_API_BASE}/accounts/${CF_ACCT_B}/workers/domains/cf-domain-b`)
   })
   it('缺 domain_id 的旧行拒删并提示先同步，不能用 hostname 顶替', async () => {
-    nextCfResponse = () => jsonResponse({ success: true, result: null })
+    nextCfResponse = () => jsonResponse({ success: true, result: { id: 'cf-domain-a' } })
     createForm = await rowConfirm('wd-a.example.com')
     const res = await postWithFormCookie('/worker-domains/wd-a.example.com/delete', new URLSearchParams({ account: ACCT_A, confirm_token: createForm.token }))
     expect(await res.text()).toContain('先同步')
@@ -686,7 +690,7 @@ describe('syncWorkerDomains：同步任务（spec §8、§10）', () => {
     expect((await syncAccount(ACCT_A)).status).toBe('failed')
     const acct = await accountRow(ACCT_A)
     expect(acct?.scopes).toContain('missing:Workers Metadata:Read')
-    expect(acct?.scopes_probed_at).not.toBeNull()
+    expect(acct?.scopes_probed_at).toBeNull()
     // 缺权限的账号不改 worker_domains：synced_at 仍是预置值（不是本轮同步时间）。
     expect((await domainRows()).find((r) => r.domain === 'wd-a.example.com')?.synced_at).toBe(syncedAtA)
   })
@@ -732,7 +736,7 @@ describe('syncWorkerDomains：同步任务（spec §8、§10）', () => {
       new Date().toISOString(),
     )
     const { runScheduled } = await import('../../src/index')
-    await runScheduled(env, fakeCtx())
+    await runScheduled({ ...env, D1_QUERY_BUDGET: '100' }, fakeCtx())
     const rows = await query<{ id: string; status: string }>(
       env.DB,
       'SELECT id, status FROM sync_runs WHERE id = ?',
@@ -855,9 +859,9 @@ function jsonResponse(payload: unknown, status = 200): Response {
 
 /** 从页面的建自定义域表单里取二次确认 token 与配套 Cookie（真实用户路径）。 */
 async function confirmToken(): Promise<{ token: string; cookie: string }> {
-  const res = await get('/worker-domains', { auth: true })
+  const res = await get('/worker-domains/new', { auth: true })
   const html = await res.text()
-  const createFormHtml = /<form method="post" action="\/worker-domains">([\s\S]*?)<\/form>/.exec(html)?.[1] ?? ''
+  const createFormHtml = /<form method="post" action="\/worker-domains"[^>]*>([\s\S]*?)<\/form>/.exec(html)?.[1] ?? ''
   const match = /name="confirm_token" value="([^"]+)"/.exec(createFormHtml)
   const setCookie = res.headers.get('set-cookie') ?? ''
   const cookieMatch = /cfhub-confirm=([^;]+)/.exec(setCookie)

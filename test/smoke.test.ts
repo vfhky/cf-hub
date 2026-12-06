@@ -307,7 +307,7 @@ describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可
       const page = await get(path)
       expect(page.status, path).toBe(200)
       const body = await page.text()
-      expect(body, path).toContain('<table')
+      expect(body, path).toContain('还没有匹配的')
       for (const needle of FORBIDDEN_IN_BODY) {
         expect(body.includes(needle), `${path} body 不得包含 ${needle}`).toBe(false)
       }
@@ -385,9 +385,8 @@ describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可
     expect(fetchMock).toHaveBeenCalledTimes(1)
   }, 20_000)
 
-  it('登录后落地页 /dashboard 是跨账号视图（两个模块的数据同在一页，不是占位 stub）', async () => {
-    // I1 回归：`/dashboard` 曾是硬编码 stub（`<h1>dashboard</h1>` + 一个链接），
-    // 登录后落在一个没有产品数据的页面。这里断言它真的渲染两个模块的数据。
+  it('登录后落地页 /dashboard 是D1聚合总览，资源入口仍提供真实列表', async () => {
+    // 总览聚合缓存数量；资源明细由对应模块列表提供，GET都不实时打CF。
     nextCfResponse = () =>
       jsonResponse({
         success: true,
@@ -411,11 +410,13 @@ describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可
     expect(res.status).toBe(200)
     const body = await res.text()
 
-    // Zone 区块的数据来自 D1。
-    expect(body).toContain('dash-zone.example.com')
-    // Workers 自定义域区块也在同一页（两个模块的区块标题都在）。
-    expect(body).toContain('Workers 自定义域（跨账号）')
-    expect(body).toContain('新建自定义域')
+    expect(body).toContain('资源总览')
+    expect(body).toContain('<dt>Zone 缓存</dt><dd>1</dd>')
+    expect(body).toContain('Workers 自定义域')
+    expect(body).not.toContain('dash-zone.example.com')
+    expect(body).not.toContain('新建自定义域')
+    const zoneList = await get('/zones')
+    expect(await zoneList.text()).toContain('dash-zone.example.com')
     // 不再是 stub。
     expect(body).not.toContain('<h1>dashboard</h1>')
     // 页面永不实时打 CF（spec §10）。
@@ -431,9 +432,9 @@ describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可
       jsonResponse({ success: true, result: { id: 'zone_new', name: 'new.example.com', status: 'pending', name_servers: [] } })
     await loginAndGetCookie()
 
-    const page = await get('/zones')
+    const page = await get('/zones/new')
     const html = await page.text()
-    const formHtml = /<form method="post" action="\/zones">([\s\S]*?)<\/form>/.exec(html)?.[1] ?? ''
+    const formHtml = /<form method="post" action="\/zones"[^>]*>([\s\S]*?)<\/form>/.exec(html)?.[1] ?? ''
     const token = /name="confirm_token" value="([^"]+)"/.exec(formHtml)?.[1] ?? ''
     const confirmCookie = /cfhub-confirm=([^;]+)/.exec(page.headers.get('set-cookie') ?? '')?.[1] ?? ''
     expect(token).not.toBe('')
@@ -453,7 +454,9 @@ describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可
         confirm_token: token,
       }).toString(),
     })
-    expect(await res.text()).toContain('已创建')
+    expect(res.status).toBe(302)
+    expect(res.headers.get('location')).toBe(`/zones?account=${ROW_ID}`)
+    expect(await (await get(res.headers.get('location')!)).text()).toContain('new.example.com')
 
     // zones.account_id 必须是行 id（外键指向 accounts.id）；写错成 cf_account_id
     // 会撞外键约束（真 D1 会报 SQLITE_CONSTRAINT），这条断言直接盯住它。

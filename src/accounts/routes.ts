@@ -22,8 +22,10 @@ import {
   sealToken,
 } from '../services/accounts'
 import { runMutation, type MutationOutcome } from '../services/mutation'
-import { accountsPage, type AccountRowView } from '../views/accounts'
-import { listAccounts } from '../services/accounts'
+import { accountsPage, accountDetailPage, accountNewPage } from '../views/accounts'
+import { listWorkspaceAccounts, loadWorkspaceAccounts, loadAccountOverview, readWorkspaceOperations, parsePage, WorkspaceContextError } from '../services/workspace'
+import { MODULE_REGISTRY } from '../modules/registry'
+import { basicWorkspaceContext } from '../views/layout'
 import { escapeHtml } from '../views/html'
 
 /** 路由依赖（由 `index.ts` 从已校验配置传入；本模块不读 env）。 */
@@ -47,29 +49,55 @@ export function accountsRoutes(options: AccountsRouteOptions): Hono<{ Bindings: 
   const { db, tokenEncKey, budget } = options
   const app = new Hono<{ Bindings: Env; Variables: Variables }>()
 
-  // 列表在 dashboard 的账号面板里，这里只做重定向，避免两处重复渲染。
-  app.get('/', (c) => c.redirect('/dashboard'))
+  app.get('/', async c => {
+    const accountId = c.req.query('account') || undefined
+    const [page, accounts] = await Promise.all([
+      listWorkspaceAccounts(db, parsePage(c.req.query('page')), accountId), loadWorkspaceAccounts(db, accountId),
+    ])
+    const confirmToken = c.get('confirmationToken')
+    const response = c.html(accountsPage(page.rows.map(row => ({ id: row.id, name: row.name,
+      cfAccountId: row.cf_account_id, scopes: row.scopes })), undefined, confirmToken, page,
+      { ...basicWorkspaceContext(accounts, confirmToken), accountId }))
+    setConfirmationCookies(response.headers, confirmToken)
+    return response
+  })
+
+  app.get('/new', async c => {
+    const accounts = await loadWorkspaceAccounts(db)
+    const confirmToken = c.get('confirmationToken')
+    const response = c.html(accountNewPage(basicWorkspaceContext(accounts, confirmToken)))
+    setConfirmationCookies(response.headers, confirmToken)
+    return response
+  })
+
+  app.get('/:id', async c => {
+    const account = await loadAccountOverview(db, c.req.param('id'))
+    if (account === undefined) throw new WorkspaceContextError()
+    const [accounts, states] = await Promise.all([
+      loadWorkspaceAccounts(db, account.id), readWorkspaceOperations(db, [account.id], MODULE_REGISTRY.map(module => module.manifest.id)),
+    ])
+    const confirmToken = c.get('confirmationToken')
+    const response = c.html(accountDetailPage(basicWorkspaceContext(accounts, confirmToken, account.id), account, states))
+    setConfirmationCookies(response.headers, confirmToken)
+    return response
+  })
 
   /**
-   * 建账号失败：渲染**完整页面**（账号列表 + 表单 + 错误）。
-   *
-   * 刻意不直接返回 `accountsFormHtml()` 片段——那样浏览器会渲染成没有
-   * `<html>`/没有样式表的原始内容（用户看到的「没有任何 UI」就是这个）。
+   * 创建失败返回独立表单，仅保留非秘密字段；删除失败返回账号列表。
+   * 两种响应均复用公共壳与会话确认凭据，不回填Token。
    */
   async function renderError(
     c: Context<{ Bindings: Env; Variables: Variables }>,
     error: string,
+    values?: { name: string; cfAccountId: string },
   ): Promise<Response> {
-    const rows = await listAccounts(db)
-    const accounts: AccountRowView[] = rows.map((r) => ({
-      id: r.id,
-      name: r.name,
-      cfAccountId: r.cfAccountId,
-      scopes: r.scopes,
-    }))
+    const accounts = await loadWorkspaceAccounts(db)
     // 错误页复用当前会话的稳定凭据并刷新根 Cookie，允许修正字段后继续提交。
     const confirmToken = c.get('confirmationToken')
-    const response = c.html(accountsPage(accounts, error, confirmToken), 200)
+    const context = basicWorkspaceContext(accounts, confirmToken)
+    const response = c.html(values === undefined
+      ? accountsPage(accounts.map(row => ({ id: row.id, name: row.name, cfAccountId: row.cf_account_id, scopes: row.scopes })), error, confirmToken, undefined, context)
+      : accountNewPage(context, error, values), 200)
     setConfirmationCookies(response.headers, confirmToken)
     return response
   }
@@ -83,7 +111,7 @@ export function accountsRoutes(options: AccountsRouteOptions): Hono<{ Bindings: 
     const expected = readConfirmCookie(c, c.get('confirmationToken'))
 
     if (name === '' || cfAccountId === '' || token === '') {
-      return renderError(c, ERR_REQUIRED)
+      return renderError(c, ERR_REQUIRED, { name, cfAccountId })
     }
 
     let failureMessage = ERR_WRITE
@@ -118,10 +146,10 @@ export function accountsRoutes(options: AccountsRouteOptions): Hono<{ Bindings: 
       },
     )
     if (result.status === 'rejected') {
-      return renderError(c, ERR_CONFIRM)
+      return renderError(c, ERR_CONFIRM, { name, cfAccountId })
     }
     if (result.status === 'failed') {
-      return renderError(c, failureMessage)
+      return renderError(c, failureMessage, { name, cfAccountId })
     }
     return c.redirect('/dashboard')
   })

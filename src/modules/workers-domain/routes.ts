@@ -33,14 +33,18 @@ import { Hono, type Context } from 'hono'
 import type { ModuleRouteDeps, ModuleMutationRequest as MutationRequest, ModuleMutationOutcome as MutationOutcome } from '../types'
 import type { ReadPrepareDb } from '../../db/client'
 import type { AccountRow, WorkerDomainRow } from '../../services/cache-types'
-import { WORKER_DOMAIN_ROUTES } from './manifest'
+import { WORKER_DOMAIN_ROUTES, WORKER_DOMAIN_SYNC_TASK_ID } from './manifest'
+import { readActiveSyncRun } from '../../sync/run-state'
 import type { Env, Variables } from '../../app-types'
 import { query } from '../../db/client'
 import { readCfResult } from '../../integrations/cf/response'
 import { CfError, cfErrorFromResponse, isCfFailure } from '../../integrations/cf/errors'
 import { readConfirmCookie, setConfirmationCookies } from '../../services/confirmation'
 import { escapeHtml } from '../../views/html'
-import { renderWorkerDomainPage } from '../../views/dashboard-view'
+import { workerDomainListPage, workerDomainCreatePage, type WorkerDomainFormValues } from './views'
+import { listWorkspaceWorkerDomains, loadWorkspaceAccounts, readWorkspaceOperations, parsePage, submittedAccountId, WorkspaceContextError } from '../../services/workspace'
+import { resourceUrl, basicWorkspaceContext, publicPage } from '../../views/layout'
+import { workersDomainManifest } from './manifest'
 import { capabilityNote, parseWorkerDomainResult, scopeUpdateStatement, zoneIdForAccount, REQUIRED_SCOPES } from './shared'
 
 export type WorkerDomainRouteOptions = ModuleRouteDeps
@@ -63,21 +67,6 @@ interface AccountRef {
   rowId: string
   /** `accounts.cf_account_id`（CF 路径段、审计 `account` 列）。 */
   accountId: string
-}
-
-async function loadAccounts(db: ReadPrepareDb): Promise<AccountRow[]> {
-  return query<AccountRow>(
-    db,
-    'SELECT id, name, cf_account_id, scopes, scopes_probed_at FROM accounts',
-  )
-}
-
-/** 跨账号读全部自定义域：页面唯一数据源（只读 D1）。 */
-async function loadWorkerDomains(db: ReadPrepareDb): Promise<WorkerDomainRow[]> {
-  return query<WorkerDomainRow>(
-    db,
-    'SELECT account_id, domain, domain_id, worker_name, zone, status FROM worker_domains',
-  )
 }
 
 /** 失败提示：只出固定串 + 权限名（不含响应体、不含 Token）。 */
@@ -187,6 +176,7 @@ export function workerDomainRoutes(
           ),
         scopeStmt,
       ],
+      cacheScopes: [{ target: 'workers-domain', accountId: account.rowId }],
       audit: { action: 'worker_domain.create', target: domain, result: 'ok' },
       cfSummary,
       html: `<div class="notice">已创建 ${escapeHtml(domain)}（Worker: ${escapeHtml(workerName)}）</div>`,
@@ -223,6 +213,10 @@ export function workerDomainRoutes(
         }
       }
 
+      await readCfResult(res, value => {
+        if (typeof value !== 'object' || value === null || Array.isArray(value)
+          || (value as { id?: unknown }).id !== domainId) throw new CfError('other', res.status)
+      })
       const scopeStmt = await scopeUpdateStatement(
         ctx.db,
         account.rowId,
@@ -236,6 +230,7 @@ export function workerDomainRoutes(
             .bind(account.rowId, domain),
           scopeStmt,
         ],
+        cacheScopes: [{ target: 'workers-domain', accountId: account.rowId }],
         audit: { action: 'worker_domain.delete', target: domain, result: 'ok' },
         cfSummary,
         html: `<div class="notice">已删除 ${escapeHtml(domain)}</div>`,
@@ -246,21 +241,34 @@ export function workerDomainRoutes(
   /**
    * 渲染自定义域页并刷新当前会话的根路径确认 Cookie。
    *
-   * GET 与写操作的 POST 共用：写完后**原地重渲染列表**（顶部显示管线产出的结果片段），
-   * 而不是跳到一个只有一行字的结果页。
+   * GET与删除使用有界列表；创建成功转入确定账号的列表，失败返回独立表单。
+   * 响应只展示管线产出的脱敏结果，不接受客户端指定的返回URL。
    */
   async function renderPage(
     c: Context<{ Bindings: Env; Variables: Variables }>,
     noticeHtml?: string,
+    accountIdOverride?: string,
   ): Promise<Response> {
-    const [accounts, domains] = await Promise.all([loadAccounts(db), loadWorkerDomains(db)])
-    // 全页共用一个二次确认 token：表单回传值与 Cookie 里的期望值一致（双提交）。
+    const accountId = accountIdOverride ?? (c.req.query('account') || undefined)
+    const q = c.req.query('q'), status = c.req.query('status')
+    const page = await listWorkspaceWorkerDomains(db, { accountId, q, status, page: parsePage(c.req.query('page')) })
+    const accounts = await loadWorkspaceAccounts(db, accountId, page.rows.map(row => row.account_id))
+    const operationStates = await readWorkspaceOperations(db, accounts.map(row => row.id), [workersDomainManifest.id])
     const confirmToken = c.get('confirmationToken')
-    const response = c.html(renderWorkerDomainPage(accounts, domains, confirmToken, noticeHtml))
+    const response = c.html(workerDomainListPage(basicWorkspaceContext(accounts, confirmToken, accountId), accounts, page, operationStates, { accountId, q, status }, noticeHtml))
     setConfirmationCookies(response.headers, confirmToken)
     return response
   }
 
+  async function renderNewPage(c: Context<{ Bindings: Env; Variables: Variables }>, noticeHtml?: string, values: WorkerDomainFormValues = {}, accountId?: string): Promise<Response> {
+    const selected = accountId ?? (c.req.query('account') || undefined)
+    const accounts = await loadWorkspaceAccounts(db, selected)
+    const confirmToken = c.get('confirmationToken')
+    const response = c.html(workerDomainCreatePage(basicWorkspaceContext(accounts, confirmToken, selected), values, noticeHtml))
+    setConfirmationCookies(response.headers, confirmToken)
+    return response
+  }
+  app.on(WORKER_DOMAIN_ROUTES.new.method, WORKER_DOMAIN_ROUTES.new.path, c => renderNewPage(c))
   app.on(WORKER_DOMAIN_ROUTES.list.method, WORKER_DOMAIN_ROUTES.list.path, (c) => renderPage(c))
 
   app.on(WORKER_DOMAIN_ROUTES.create.method, WORKER_DOMAIN_ROUTES.create.path, async (c) => {
@@ -270,13 +278,14 @@ export function workerDomainRoutes(
     const zone = form?.get('zone')
     const account = form?.get('account')
     const confirmToken = form?.get('confirm_token')
-    const accountId = typeof account === 'string' && account !== '' ? account : null
+    const accountId = submittedAccountId(account, c.req.query('account'))
     // 表单里的 account 是 D1 行 id；CF 路径要的是该行的 cf_account_id（本地查，不打 CF）。
     const accountCfId = await cfAccountIdOfRow(accountId)
     const expected = readConfirmCookie(c, c.get('confirmationToken'))
     const domainName = typeof domain === 'string' ? domain : ''
     const worker = typeof workerName === 'string' ? workerName : ''
     const zoneName = typeof zone === 'string' ? zone : ''
+    let created = false
 
     const result = await runMutation(
       mutationReq(
@@ -303,17 +312,20 @@ export function workerDomainRoutes(
             html: '<div class="error">Zone 与 Worker 必须同账号</div>',
           }
         }
-        return applyCreate(ctx, req, { rowId: accountId, accountId: accountCfId }, domainName, worker, zoneName, zoneId)
+        const outcome = await applyCreate(ctx, req, { rowId: accountId, accountId: accountCfId }, domainName, worker, zoneName, zoneId)
+        created = outcome.audit.result === 'ok'
+        return outcome
       },
     )
-    return renderPage(c, result.html)
+    if (result.status === 'ok' && created) return c.redirect(resourceUrl(workersDomainManifest.prefix, { accountId: accountId! }))
+    return renderNewPage(c, result.html, { domain: domainName, worker_name: worker, zone: zoneName }, accountCfId === '' ? undefined : accountId ?? undefined)
   })
 
   app.on(WORKER_DOMAIN_ROUTES.delete.method, WORKER_DOMAIN_ROUTES.delete.path, async (c) => {
     const domain = c.req.param('id')!
     const form = await c.req.formData().catch(() => null)
     const confirmToken = form?.get('confirm_token')
-    const account = await accountOfDomain(domain, form?.get('account'))
+    const account = await accountOfDomain(domain, submittedAccountId(form?.get('account'), c.req.query('account')))
     const result = await runMutation(
       mutationReq(
         c,
@@ -335,14 +347,24 @@ export function workerDomainRoutes(
               })
             : applyDelete(domain, account, account.domainId)(ctx, req),
     )
-    return renderPage(c, result.html)
+    return renderPage(c, result.html, account?.rowId)
   })
 
   app.on(WORKER_DOMAIN_ROUTES.sync.method, WORKER_DOMAIN_ROUTES.sync.path, async (c) => {
-    const state = await scheduleSync(c.executionCtx)
-    if (state === 'budget_insufficient') return c.html('<div class="notice">同步预算不足，请稍后重试</div>')
-    if (state === 'busy') return c.html('<div class="notice">同步进行中</div>')
-    return renderPage(c, '<div class="notice">已排队</div>')
+    const form = await c.req.formData().catch(() => null)
+    const urlAccount = c.req.query('account') || undefined
+    const submitted = form?.get('account') || urlAccount
+    const accountId = submittedAccountId(submitted, urlAccount) ?? undefined
+    if (submitted && accountId === undefined) throw new WorkspaceContextError()
+    const scope = { accountId }
+    const state = await scheduleSync(c.executionCtx, scope)
+    if (state === 'budget_insufficient') return c.html(publicPage('同步暂不可用', `<p class="notice">同步预算不足，请稍后重试</p><a class="btn" href="${escapeHtml(resourceUrl(workersDomainManifest.prefix, scope))}">返回资源页</a>`))
+    if (state === 'busy') return renderPage(c, '<div class="notice">同步进行中</div>', accountId)
+    if (state === 'deferred') {
+      const active = await readActiveSyncRun(db, WORKER_DOMAIN_SYNC_TASK_ID, scope)
+      return renderPage(c, `<div class="notice">同步等待重试，下次可执行：${escapeHtml(active?.next_attempt_at ?? '请稍后重试')}</div>`, accountId)
+    }
+    return renderPage(c, '<div class="notice">已排队</div>', accountId)
   })
 
   /**

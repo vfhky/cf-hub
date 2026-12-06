@@ -145,7 +145,8 @@ describe('持久页执行器', () => {
     expect(result).toEqual({ status: 'partial', processed: 1 })
     const row = (await runRow('budget'))!
     expect(row.status).toBe('partial')
-    expect(JSON.parse(row.cursor!)).toEqual({ version: 1, accounts: ['a', 'b'], accountIndex: 1, page: 1 })
+    expect(JSON.parse(row.cursor!)).toEqual({ version: 2, accounts: ['a', 'b'], accountIndex: 1, page: 1,
+      hadFailures: false, snapshot: { received: 0 } })
     expect(row.finished_at).not.toBeNull()
     expect(await acquireLock(env.DB, 'next-owner')).toBe(true)
   })
