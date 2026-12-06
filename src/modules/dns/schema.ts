@@ -112,7 +112,7 @@ export function dnsReadonlyReason(record: DnsRecord): string | null {
   const keys = record.type === 'CNAME' ? [...SETTINGS_KEYS, 'flatten_cname'] : SETTINGS_KEYS
   if (raw.settings !== undefined && (!object(raw.settings)
     || Object.entries(raw.settings).some(([key, value]) => !keys.includes(key) || typeof value !== 'boolean'))) return '高级设置不能无损回写，仅支持只读'
-  if ((raw.comment !== undefined && typeof raw.comment !== 'string') || (raw.tags !== undefined && !Array.isArray(raw.tags))
+  if ((raw.comment !== undefined && raw.comment !== null && typeof raw.comment !== 'string') || (raw.tags !== undefined && !Array.isArray(raw.tags))
     || (raw.private_routing !== undefined && (!ADDRESS_TYPES.includes(record.type) || typeof raw.private_routing !== 'boolean'))
     || raw.data !== undefined || Object.keys(raw).some(key => !RESPONSE_KEYS.has(key))
     || (record.type === 'MX' && record.priority === null)) return '高级字段不能无损回写，仅支持只读'
@@ -176,7 +176,8 @@ export function dnsWritePayload(input: DnsInput, current?: DnsRecord): Record<st
   if (PROXY_TYPES.includes(input.type)) payload.proxied = input.proxied ?? false
   if (input.type === 'MX') payload.priority = input.priority
   if (current) {
-    for (const key of ['comment', 'tags', 'settings']) if (current.raw[key] !== undefined) payload[key] = current.raw[key]
+    // 上游null表示无注释；请求schema只接受字符串，不回传null。
+    for (const key of ['comment', 'tags', 'settings']) if (current.raw[key] !== undefined && (key !== 'comment' || current.raw[key] !== null)) payload[key] = current.raw[key]
     if (ADDRESS_TYPES.includes(input.type) && current.raw.private_routing !== undefined) payload.private_routing = current.raw.private_routing
   }
   return payload

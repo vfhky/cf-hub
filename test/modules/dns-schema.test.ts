@@ -117,7 +117,7 @@ describe('DNS响应无损模型和请求白名单', () => {
     expect(api.dnsReadonlyReason(parsed)).not.toBeNull()
     expect(() => api.parseDnsInput(form(), 'example.test', parsed)).toThrow(api.DnsValidationError)
   })
-  it.each([{ id: '' }, { name: '' }, { ttl: 0 }, { content: 1 }, { proxied: 1 }, { proxiable: 'true' }, { priority: 65536 }, { tags: [1] }, { settings: [] }])('畸形响应不能退化成空记录 %j', async fields => {
+  it.each([{ id: '' }, { name: '' }, { ttl: 0 }, { content: 1 }, { proxied: 1 }, { proxiable: 'true' }, { priority: 65536 }, { tags: [1] }, { settings: [] }, { comment: 1 }, { comment: false }])('畸形响应不能退化成空记录 %j', async fields => {
     const api = await schema()
     expect(() => api.parseDnsRecord(record(fields))).toThrow(api.DnsValidationError)
   })
@@ -130,6 +130,15 @@ describe('DNS响应无损模型和请求白名单', () => {
       comment: 'fixture comment', tags: ['fixture:tag'], settings: { ipv4_only: true, ipv6_only: false }, private_routing: true })
     expect(current.raw.modified_on).toBe('2026-12-01T00:00:00Z')
   })
+  it.each([null, undefined, '', 'fixture comment'])('空注释%s不限制写入；请求只保留字符串注释', async comment => {
+    const api = await schema()
+    const current = api.parseDnsRecord(record({ comment, tags: [], settings: {}, meta: {} }))
+    expect(api.dnsReadonlyReason(current)).toBeNull()
+    const payload = api.dnsWritePayload(api.parseDnsInput(form(), 'example.test', current), current)
+    if (typeof comment === 'string') expect(payload.comment).toBe(comment)
+    else expect(payload).not.toHaveProperty('comment')
+    expect(current.raw.comment).toBe(comment)
+  })
   it('CNAME保留flatten_cname；MX/TXT不回写private_routing或伪造代理', async () => {
     const api = await schema()
     const current = api.parseDnsRecord(record({ type: 'CNAME', name: 'www.example.test', content: 'target.example.test', settings: { flatten_cname: true } }))
@@ -140,7 +149,7 @@ describe('DNS响应无损模型和请求白名单', () => {
   it.each([
     { settings: { future_setting: true } }, { settings: { ipv4_only: 'opaque' } }, { meta: { auto_added: true } },
     { meta: { managed_by_apps: true } }, { meta: { managed_by_argo_tunnel: true } }, { meta: { shadowed_by: { id: 'platform' } } },
-    { locked: true }, { type: 'TXT', private_routing: true }, { content: undefined }, { comment: null },
+    { locked: true }, { type: 'TXT', private_routing: true }, { content: undefined },
     { proxied: undefined }, { proxied: true, proxiable: null }, { type: 'TXT', proxied: true },
   ])('无法无损表达或平台管理记录只能只读 %j', async fields => {
     const api = await schema()

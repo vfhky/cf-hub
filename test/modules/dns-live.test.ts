@@ -100,6 +100,22 @@ describe('实时DNS读取、筛选、单Zone计数', () => {
 })
 
 describe('无缓存DNS严格业务写', () => {
+  for (const action of ['update', 'delete'] as const) it.each(types)(`comment为null的${action} $type可写，不发送null注释`, async input => {
+    current = rawRecord({ ...input, priority: input.type === 'MX' ? Number(input.priority) : undefined,
+      proxiable: ['A', 'AAAA', 'CNAME'].includes(input.type), comment: null, tags: [], settings: {}, meta: {} })
+    const html = await (await w.get('/dns-records/same/edit?account=a&zone=x')).text()
+    expect(html).toContain('确认保存')
+    calls = []
+    const res = await w.post(`/dns-records/same/${action}?account=a&zone=x`, { ...fields(input.type), ...input, name: 'www', ttl: '300' })
+    expect(res.status).toBe(302)
+    expect(calls.map(call => call.method)).toEqual(['GET', 'GET', action === 'update' ? 'PATCH' : 'DELETE'])
+    if (action === 'update') {
+      expect(calls[2]?.payload).not.toHaveProperty('comment')
+      expect(calls[2]?.payload).toMatchObject({ tags: [], settings: {} })
+    }
+    expect(await query(env.DB, 'SELECT action, result FROM audit')).toEqual([{ action: `dns_record.${action}`, result: 'ok' }])
+    expect(await query(env.DB, 'SELECT * FROM dns_records')).toEqual([])
+  })
   for (const action of ['create', 'update', 'delete'] as const) it.each(types)(`${action} $type 保留业务校验与高级字段，只落审计和写证据`, async input => {
     current = rawRecord({ ...input, priority: input.type === 'MX' ? 10 : undefined, comment: 'live-comment', tags: ['live:tag'], settings: { ipv4_only: true }, ...(['A', 'AAAA'].includes(input.type) ? { private_routing: true } : {}) })
     const res = await w.post(`/dns-records${action === 'create' ? '' : `/same/${action}`}?account=a&zone=x`, { ...fields(input.type), ...input, name: 'www', ttl: '300' })
