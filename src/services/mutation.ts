@@ -60,6 +60,8 @@ export interface MutationResult {
    * 绝不影响已提交的变更，也绝不把这种情况伪装成"审计已记"。
    */
   auditFailed?: boolean
+  /** 已验证的CF业务写已应用，不代表本地审计已提交。 */
+  cfApplied?: boolean
 }
 
 /** 一次变更请求。模块路由从 Hono `Context` 组装后交给 `runMutation`。 */
@@ -100,6 +102,8 @@ export interface MutationOutcome {
    * 一起落库（spec §7.6"带请求 ID 与 CF 响应摘要"）。不含响应体原文。
    */
   cfSummary?: string
+  /** 仅在CF业务写响应已通过验证后置true，不能从读取成功推导。 */
+  cfApplied?: boolean
 }
 
 /** 模块执行体签名。`ctx` 只给窄依赖（`db`），模块拿不到别的。 */
@@ -161,8 +165,8 @@ function rejectedHtml(): string {
 }
 
 /** 失败路径的 HTML 片段：只出错误码与请求 ID（spec §7.5）。 */
-function failedHtml(requestId: string): string {
-  return `<div class="error">变更失败（请求 ID: ${escapeHtml(requestId)}）</div>`
+function failedHtml(requestId: string, cfApplied = false): string {
+  return `<div class="error">${cfApplied ? 'CF已应用但本地审计未完成，请核实后再操作' : '变更失败'}（请求 ID: ${escapeHtml(requestId)}）</div>`
 }
 
 /** 把 CF 响应摘要并入 target（audit 表无自由文本列）。 */
@@ -275,7 +279,8 @@ export async function runMutation(
       result: 'failed',
     })
     // audited=false 时连这条痕迹都没留下：状态仍是 failed，但额外标记出来。
-    return { status: 'failed', html: failedHtml(requestId), requestId, auditFailed: !audited }
+    return { status: 'failed', html: failedHtml(requestId, outcome.cfApplied === true), requestId, auditFailed: !audited,
+      ...(outcome.cfApplied === true ? { cfApplied: true } : {}) }
   }
 
   // 4) 失效缓存（事务提交之后）。
@@ -294,5 +299,6 @@ export async function runMutation(
     }
   }
 
-  return { status: 'ok', html: outcome.html, requestId, auditFailed }
+  return { status: 'ok', html: outcome.html, requestId, auditFailed,
+    ...(outcome.cfApplied === true ? { cfApplied: true } : {}) }
 }

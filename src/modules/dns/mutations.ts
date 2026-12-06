@@ -1,13 +1,14 @@
 /** DNS变更只执行验证/CF调用并产出语句；实际提交和审计由MutationService完成。 */
-import { query } from '../../db/client'
 import { CfError, cfErrorFromResponse } from '../../integrations/cf/errors'
+import { CfReadTimeoutError } from '../../integrations/cf/read'
 import { readCfResult } from '../../integrations/cf/response'
-import { loadWorkspaceZone, loadWorkspaceDnsRecord, WorkspaceContextError } from '../../services/workspace'
+import { WorkspaceContextError } from '../../services/workspace'
+import { loadLiveAccount } from '../../services/live-read'
 import { operationStateStatement } from '../../services/operation-state'
 import type { ModuleRouteDeps, ModuleMutationOutcome } from '../types'
-import { assertDnsZoneOwnership } from './client'
-import { parseDnsRecord, parseDnsInput, dnsWritePayload, dnsReadonlyReason, normalizeDnsName, DnsValidationError, type DnsInput, type DnsRecord } from './schema'
-import { dnsRecordStatement } from './cache'
+import { getLiveZone } from '../zone/queries'
+import { getLiveDns } from './queries'
+import { parseDnsRecord, parseDnsInput, validateDnsForm, dnsWritePayload, dnsReadonlyReason, DnsValidationError, type DnsInput, type DnsRecord } from './schema'
 import { dnsManifest } from './manifest'
 
 export type DnsAction = 'create' | 'update' | 'delete'
@@ -36,35 +37,23 @@ function assertWrittenRecord(record: DnsRecord, expected: DnsInput, payload: Rec
       || Object.entries(payload.settings as Record<string, boolean>).some(([key, value]) => (settings as Record<string, unknown>)[key] !== value)) throw new DnsValidationError()
   }
 }
-export async function applyDnsChange(deps: Pick<ModuleRouteDeps, 'db' | 'cfRequest'>, target: DnsTarget | null,
+export async function applyDnsChange(deps: Pick<ModuleRouteDeps, 'db' | 'cfRequest' | 'readCf'>, target: DnsTarget | null,
   action: DnsAction, form: FormData, recordId?: string): Promise<ModuleMutationOutcome> {
   const audit = { action: `dns_record.${action}`, target: recordId ?? target?.zoneId ?? null }
   let attempted = false, httpStatus: number | null = null
   try {
-    if (!target) throw new WorkspaceContextError()
-    const zone = await loadWorkspaceZone(deps.db, target.accountId, target.zoneId)
-    const account = (await query<{ cf_account_id: string }>(deps.db, 'SELECT cf_account_id FROM accounts WHERE id = ?', target.accountId))[0]
-    if (!account) throw new WorkspaceContextError()
-    const cached = recordId === undefined ? undefined : parseDnsRecord(JSON.parse((await loadWorkspaceDnsRecord(deps.db, target.accountId, target.zoneId, recordId)).record_json))
-    if (cached && dnsReadonlyReason(cached) !== null) throw new DnsValidationError()
-    if (action !== 'create' && !cached) throw new WorkspaceContextError()
-    if (action !== 'delete') parseDnsInput(form, zone.name, cached)
-    const ref = { rowId: target.accountId, accountId: account.cf_account_id }
-    attempted = true
-    const verified = await assertDnsZoneOwnership(deps, ref, target.zoneId)
+    if (!target || (action !== 'create' && !recordId)) throw new WorkspaceContextError()
+    validateDnsForm(form, action)
+    const ref = await loadLiveAccount(deps.db, target.accountId)
     let current: DnsRecord | undefined
+    const verified = recordId === undefined ? await getLiveZone(deps.readCf, ref, target.zoneId)
+      : await getLiveDns(deps.readCf, ref, target.zoneId, recordId).then(result => { current = result.record; return result.zone })
+    if (current && (current.type !== form.get('expected_type') || current.name !== form.get('expected_name') || dnsReadonlyReason(current) !== null)) throw new DnsValidationError()
     const path = `/zones/${encodeURIComponent(target.zoneId)}/dns_records`
-    if (recordId !== undefined) {
-      const response = await deps.cfRequest(ref, `${path}/${encodeURIComponent(recordId)}`)
-      if (response instanceof CfError) throw response
-      httpStatus = response.status
-      current = await readCfResult(response, parseDnsRecord)
-      if (current.id !== recordId || current.type !== cached?.type || dnsReadonlyReason(current) !== null) throw new DnsValidationError()
-      normalizeDnsName(`${current.name.replace(/\.$/, '')}.`, verified.name)
-    }
     const input = action === 'delete' ? undefined : parseDnsInput(form, verified.name, current)
     const payload = input === undefined ? undefined : dnsWritePayload(input, current)
     httpStatus = null
+    attempted = true
     const response = await deps.cfRequest(ref, recordId === undefined ? path : `${path}/${encodeURIComponent(recordId)}`, {
       method: action === 'create' ? 'POST' : action === 'update' ? 'PATCH' : 'DELETE',
       ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
@@ -81,14 +70,11 @@ export async function applyDnsChange(deps: Pick<ModuleRouteDeps, 'db' | 'cfReque
       record = await readCfResult(response, parseDnsRecord)
       assertWrittenRecord(record, input!, payload!, verified.name, recordId)
     }
-    return { statements: [action === 'delete'
-      ? deps.db.prepare('DELETE FROM dns_records WHERE account_id = ? AND zone_id = ? AND record_id = ?').bind(target.accountId, target.zoneId, recordId!)
-      : dnsRecordStatement(deps.db, target.accountId, target.zoneId, record!, now),
-      operationStateStatement({ module: dnsManifest.id, accountId: target.accountId, zoneId: target.zoneId, operation: 'write' }, { result: 'ok', httpStatus, checkedAt: now })],
-      cacheScopes: [{ target: 'dns-records', accountId: target.accountId, zoneId: target.zoneId }],
+    return { statements: [operationStateStatement({ module: dnsManifest.id, accountId: target.accountId, zoneId: target.zoneId, operation: 'write' }, { result: 'ok', httpStatus, checkedAt: now })],
+      cfApplied: true,
       audit: { ...audit, result: 'ok' }, cfSummary: `cf:status=${httpStatus}`, html: '<div class="notice">DNS变更已提交</div>' }
   } catch (error) {
-    if (!(error instanceof CfError) && !(error instanceof DnsValidationError) && !(error instanceof WorkspaceContextError)) throw error
+    if (!(error instanceof CfError) && !(error instanceof CfReadTimeoutError) && !(error instanceof DnsValidationError) && !(error instanceof WorkspaceContextError)) throw error
     const status = error instanceof CfError ? error.status : httpStatus
     const kind = error instanceof CfError ? error.kind : 'other'
     const stage = error instanceof DnsValidationError || (status !== null && status >= 200 && status < 300) ? 'validation' : 'upstream'

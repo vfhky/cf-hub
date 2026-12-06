@@ -63,6 +63,37 @@ describe('本地验收入口安全契约', () => {
     expect(response.status).toBe(429)
     expect((await cfErrorFromResponse(response)).kind).toBe('rate_limited')
   })
+  it('虚构Zone覆盖两页并执行官方contains和状态筛选', async () => {
+    const upstream = (await acceptance()).createAcceptanceOutbound('fixture')
+    const read = (query: string) => upstream(new Request(`https://api.cloudflare.com/client/v4/zones?account.id=cf-a&per_page=50&${query}`, { headers: { authorization: 'Bearer fixture-token-a' } }))
+    const first = await (await read('page=1')).json()
+    expect(first.result).toHaveLength(50)
+    expect(first.result_info.total_count).toBe(55)
+    expect((await (await read('page=2')).json()).result).toHaveLength(5)
+    expect((await (await read('page=1&name=contains:alpha0&status=active')).json()).result).toHaveLength(1)
+  })
+  it('虚构DNS执行名称与类型筛选，不能把未筛选清单冒充结果', async () => {
+    const upstream = (await acceptance()).createAcceptanceOutbound('fixture')
+    const response = await upstream(new Request('https://api.cloudflare.com/client/v4/zones/zone-a-0/dns_records?name.contains=n00&type=A&per_page=50', { headers: { authorization: 'Bearer fixture-token-a' } }))
+    expect((await response.json()).result).toHaveLength(10)
+  })
+  it('虚构上游拒绝另一账号凭据读取Zone或Workers', async () => {
+    const upstream = (await acceptance()).createAcceptanceOutbound('fixture')
+    for (const path of ['/zones/zone-b-0', '/accounts/cf-b/workers/domains']) {
+      expect((await upstream(new Request(`https://api.cloudflare.com/client/v4${path}`, { headers: { authorization: 'Bearer fixture-token-a' } }))).status).toBe(403)
+    }
+  })
+  it('虚构读取闸门仅作用本机GET，可验证请求池与取消', async () => {
+    const upstream = (await acceptance()).createAcceptanceOutbound('fixture')
+    let release!: () => void, completed = false
+    const gate = new Promise<void>(resolve => { release = resolve })
+    upstream.fixture.state.readGate = () => gate
+    const pending = upstream(new Request('https://api.cloudflare.com/client/v4/zones?account.id=cf-a', { headers: { authorization: 'Bearer fixture-token-a' } })).then(() => { completed = true })
+    await Promise.resolve(); await Promise.resolve()
+    expect(completed).toBe(false)
+    release(); await pending
+    expect(completed).toBe(true)
+  })
   it('readonly拒绝CF业务写入，不保存Headers/body或查询密钥', async () => {
     const api = await acceptance()
     const calls: unknown[] = []
@@ -89,12 +120,13 @@ describe('本地验收入口安全契约', () => {
     expect(response.status).toBe(200)
     expect(await response.json()).toEqual({ method: 'GET', redirect: 'manual', authenticated: true })
   })
-  it('readonly浏览器禁止资源业务POST，但允许本地认证/账号和只读同步', async () => {
+  it('readonly浏览器禁止资源业务与同步POST，只允许本地认证和账号初始化', async () => {
     const api = await acceptance()
     expect(() => api.assertAcceptanceAction('readonly', 'POST', '/zones/fixture-zone/delete')).toThrow('只读验收禁止业务写入')
     expect(() => api.assertAcceptanceAction('readonly', 'POST', '/dns-records')).toThrow('只读验收禁止业务写入')
     expect(() => api.assertAcceptanceAction('readonly', 'POST', '/accounts/fixture/delete')).toThrow('只读验收禁止业务写入')
-    for (const path of ['/setup', '/login', '/accounts', '/zones/sync', '/dns-records/sync']) expect(() => api.assertAcceptanceAction('readonly', 'POST', path)).not.toThrow()
+    for (const path of ['/zones', '/zones/sync', '/worker-domains/sync', '/dns-records/sync']) expect(() => api.assertAcceptanceAction('readonly', 'POST', path)).toThrow('只读验收禁止业务写入')
+    for (const path of ['/setup', '/login', '/logout', '/accounts']) expect(() => api.assertAcceptanceAction('readonly', 'POST', path)).not.toThrow()
   })
 })
 

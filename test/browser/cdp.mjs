@@ -85,7 +85,7 @@ export async function openAcceptanceBrowser(root, origin, assertAction) {
     }
     const click = async (selector, navigation = false) => {
       const previous = navigation ? (await call('Page.getFrameTree')).frameTree.frame.loaderId : null
-      const point = await evaluate(`(()=>{const el=document.querySelector(${JSON.stringify(selector)}); if(!el)return null;el.scrollIntoView({block:'center'});const r=el.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`)
+      const point = await evaluate(`(()=>{const el=document.querySelector(${JSON.stringify(selector)}); if(!el)return null;el.scrollIntoView({block:'center'});const r=Array.from(el.getClientRects()).find(r=>r.width>0&&r.height>0);return r?{x:r.x+r.width/2,y:r.y+r.height/2}:null})()`)
       if (!point) throw new Error('浏览器目标元素不存在')
       await call('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point })
       await call('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...point })

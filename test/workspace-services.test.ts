@@ -23,6 +23,21 @@ async function stateApi() {
   return api
 }
 
+describe('账号模型不依赖旧资源表', () => {
+  it('列表、详情和总览只查询账号并保留本地分页总数', async () => {
+    const { listWorkspaceAccounts, loadAccountOverview, loadOverviewTotals } = await import('../src/services/workspace')
+    const readDb = createReadPrepareDb(env.DB)
+    const db = { ...readDb, read: async <T>(sql: string, ...args: import('../src/db/client').SqlValue[]): Promise<T[]> => {
+      expect(sql).not.toMatch(/\b(?:FROM|JOIN)\s+(?:zones|dns_records|worker_domains)\b/i)
+      return readDb.read<T>(sql, ...args)
+    } }
+    expect(await listWorkspaceAccounts(db)).toEqual({ rows: [{ id: 'a', name: 'fixture', cf_account_id: 'cf-a', scopes: null, scopes_probed_at: null }], total: 1, page: 1, pageSize: 50 })
+    expect(await loadAccountOverview(db, 'a')).toEqual({ id: 'a', name: 'fixture', cf_account_id: 'cf-a', scopes: null, scopes_probed_at: null })
+    expect(await loadOverviewTotals(db)).toEqual({ accounts: 1 })
+    expect(await loadOverviewTotals(db, 'missing')).toEqual({ accounts: 0 })
+  })
+})
+
 describe('公共缓存与操作状态能力', () => {
   it('不存在版本行读取为零，声明式增量按作用域隔离且不能直接执行', async () => {
     const { getCacheVersion, incrementCacheVersion } = await cacheApi()

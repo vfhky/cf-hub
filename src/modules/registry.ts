@@ -2,18 +2,15 @@
 import type { ModuleDefinition, ModuleManifest } from './types'
 import { zoneManifest } from './zone/manifest'
 import { zoneRoutes } from './zone/routes'
-import { createZoneSync } from './zone/sync'
 import { workersDomainManifest } from './workers-domain/manifest'
 import { workerDomainRoutes } from './workers-domain/routes'
-import { createWorkerDomainSync } from './workers-domain/sync'
 import { dnsManifest } from './dns/manifest'
 import { dnsRoutes } from './dns/routes'
-import { createDnsSync } from './dns/sync'
 
 export const MODULE_REGISTRY: readonly ModuleDefinition[] = [
-  { manifest: zoneManifest, createRoutes: zoneRoutes, createSync: createZoneSync },
-  { manifest: workersDomainManifest, createRoutes: workerDomainRoutes, createSync: createWorkerDomainSync },
-  { manifest: dnsManifest, createRoutes: dnsRoutes, createSync: createDnsSync },
+  { manifest: zoneManifest, createRoutes: zoneRoutes },
+  { manifest: workersDomainManifest, createRoutes: workerDomainRoutes },
+  { manifest: dnsManifest, createRoutes: dnsRoutes },
 ]
 
 export class UnknownModuleError extends Error {

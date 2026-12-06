@@ -17,7 +17,7 @@ export const WORKER_DOMAIN_ROUTES = {
 export const workersDomainManifest: ModuleManifest = {
   id: 'workers-domain', prefix: '/worker-domains',
   requiresScopes: [...CF_SCOPES.workersDomain.read, ...CF_SCOPES.workersDomain.write],
-  sync: { taskId: WORKER_DOMAIN_SYNC_TASK_ID, scope: 'account' },
+  syncHistory: { taskId: WORKER_DOMAIN_SYNC_TASK_ID, scope: 'account' },
   navigation: { label: 'Workers 自定义域', icon: 'workflow', order: 50 },
   routes: Object.values(WORKER_DOMAIN_ROUTES), auditEvents: WORKER_DOMAIN_AUDIT_EVENTS,
 }

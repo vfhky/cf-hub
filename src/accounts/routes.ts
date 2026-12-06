@@ -27,6 +27,10 @@ import { listWorkspaceAccounts, loadWorkspaceAccounts, loadAccountOverview, read
 import { MODULE_REGISTRY } from '../modules/registry'
 import { basicWorkspaceContext } from '../views/layout'
 import { escapeHtml } from '../views/html'
+import type { ModuleRouteDeps } from '../modules/types'
+import { acceptsLiveJson, loadLiveAccount } from '../services/live-read'
+import { loadLiveSummary } from '../services/live-summary'
+import { liveSummaryPage } from '../views/live-summary'
 
 /** 路由依赖（由 `index.ts` 从已校验配置传入；本模块不读 env）。 */
 export interface AccountsRouteOptions {
@@ -34,6 +38,7 @@ export interface AccountsRouteOptions {
   /** 账号 Token 的 AES 密钥（`getEncKey` 派生；密钥句柄不进本模块）。 */
   tokenEncKey: CryptoKey
   budget: Budget
+  live: Pick<ModuleRouteDeps, 'readCf' | 'dnsCountPageSize'>
 }
 
 /** 建账号失败的固定文案（不含用户输入、不含 Token）。 */
@@ -66,6 +71,19 @@ export function accountsRoutes(options: AccountsRouteOptions): Hono<{ Bindings: 
     const accounts = await loadWorkspaceAccounts(db)
     const confirmToken = c.get('confirmationToken')
     const response = c.html(accountNewPage(basicWorkspaceContext(accounts, confirmToken)))
+    setConfirmationCookies(response.headers, confirmToken)
+    return response
+  })
+
+  app.get('/:id/summary', async c => {
+    c.header('Vary', 'Accept'); c.header('Cache-Control', 'no-store')
+    const id = c.req.param('id')
+    if (c.req.query('account') !== undefined && c.req.query('account') !== id) throw new WorkspaceContextError()
+    const account = await loadLiveAccount(db, id)
+    const summary = await loadLiveSummary(options.live.readCf, account)
+    if (acceptsLiveJson(c.req.header('Accept'))) return c.json(summary)
+    const accounts = await loadWorkspaceAccounts(db, id), confirmToken = c.get('confirmationToken')
+    const response = c.html(liveSummaryPage(basicWorkspaceContext(accounts, confirmToken, id), summary))
     setConfirmationCookies(response.headers, confirmToken)
     return response
   })

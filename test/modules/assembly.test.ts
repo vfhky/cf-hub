@@ -53,6 +53,19 @@ function request(path: string, method = 'GET', authenticated = true) {
 }
 
 describe('统一模块装配与真实能力边界', () => {
+  it('没有同步工厂的模块正常挂载且不拿调度能力', async () => {
+    const response = await worker.fetch(request('/fixture-injected'), env, createExecutionContext(), [{ manifest: definition.manifest, createRoutes: definition.createRoutes }])
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe('fixture-get')
+    expect(capturedDeps?.scheduleSync).toBeUndefined()
+    const denied = await worker.fetch(request('/fixture-injected', 'GET', false), env, createExecutionContext(), [{ manifest: definition.manifest, createRoutes: definition.createRoutes }])
+    expect(denied.status).toBe(302)
+    expect(denied.headers.get('location')).toBe('/login')
+  })
+  it('只有工厂、没有活跃同步元信息时也不装配调度能力', async () => {
+    await fetchWith(request('/fixture-injected'), env, createExecutionContext(), [definition])
+    expect(capturedDeps?.scheduleSync).toBeUndefined()
+  })
   it('纯manifest完整JSON往返，不依赖丢弃函数来伪装纯数据', () => {
     expect(JSON.parse(JSON.stringify(zoneManifest))).toEqual(zoneManifest)
   })
@@ -126,16 +139,17 @@ describe('统一模块装配与真实能力边界', () => {
       expect(await query(secondDb, `SELECT ${column} AS resource FROM ${table}`)).toEqual([{ resource: 'second' }])
     } finally { fetcher.mockRestore() }
   })
-  it.each([zoneManifest, workersDomainManifest])('$id 手动退避响应显示实际截止时间，不冒称已排队', async manifest => {
+  it.each([zoneManifest, workersDomainManifest])('$id 停用POST不续跑，历史页保留实际截止时间', async manifest => {
     const deadline = new Date(Date.now() + 60_000).toISOString()
     await exec(env.DB, `INSERT INTO sync_runs (id, task, status, cursor, next_attempt_at)
-      VALUES ('waiting', ?, 'partial', '0', ?)`, manifest.sync!.taskId, deadline)
+      VALUES ('waiting', ?, 'partial', '0', ?)`, manifest.syncHistory!.taskId, deadline)
     const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ success: true, result: [] }))
     try {
       const response = await worker.fetch(request(`${manifest.prefix}/sync`, 'POST'), env, createExecutionContext())
-      const html = await response.text()
-      expect(response.status).toBe(200)
-      expect(html).toContain('下次可执行')
+      expect(response.status).toBe(410)
+      expect(await response.text()).toContain('同步已停用')
+      const html = await (await worker.fetch(request('/sync-runs'), env, createExecutionContext())).text()
+      expect(html).toContain('同步历史')
       expect(html).toContain(deadline)
       expect(html).not.toContain('已排队')
       expect(fetcher).not.toHaveBeenCalled()

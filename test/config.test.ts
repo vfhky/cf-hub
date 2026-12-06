@@ -7,6 +7,24 @@ const base = {
 }
 
 describe('loadConfig', () => {
+  it('实时读取默认值与显式覆盖保持同一配置源', () => {
+    const value = loadConfig(base) as unknown as Record<string, unknown>
+    expect([value.CF_READ_TIMEOUT_MS, value.LIVE_READ_CONCURRENCY, value.DNS_COUNT_PAGE_SIZE]).toEqual([8000, 3, 1])
+    const override = loadConfig({ ...base, CF_READ_TIMEOUT_MS: '1000', LIVE_READ_CONCURRENCY: '2', DNS_COUNT_PAGE_SIZE: '5' } as any) as any
+    expect([override.CF_READ_TIMEOUT_MS, override.LIVE_READ_CONCURRENCY, override.DNS_COUNT_PAGE_SIZE]).toEqual([1000, 2, 5])
+  })
+  it.each([
+    ['CF_READ_TIMEOUT_MS', ['999', '30001', '1e3', 'bad', '1.5']],
+    ['LIVE_READ_CONCURRENCY', ['0', '4', '-1', '1e3', 'bad']],
+    ['DNS_COUNT_PAGE_SIZE', ['0', '51', '-1', '1.5', 'bad']],
+  ])('%s非法时拒绝且不回显值', (name, values) => {
+    for (const value of values) {
+      expect(() => loadConfig({ ...base, [name]: value } as any)).toThrow(ConfigError)
+      try { loadConfig({ ...base, [name]: value } as any) } catch (error) {
+        expect((error as Error).message).not.toContain(value)
+      }
+    }
+  })
   it('D1 预算独立默认50，可显式配置；非法值 fail-closed', () => {
     expect((loadConfig(base) as any).D1_QUERY_BUDGET).toBe(50)
     expect((loadConfig({ ...base, D1_QUERY_BUDGET: '12' } as any) as any).D1_QUERY_BUDGET).toBe(12)

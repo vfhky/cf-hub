@@ -8,7 +8,7 @@ import { runSync } from './runner'
 
 interface Candidate { scope_key: string; run_id: string | null; last_attempt_at: string; family_last_attempt_at: string }
 interface Family {
-  definition: ModuleDefinition
+  definition: ModuleDefinition & { createSync: NonNullable<ModuleDefinition['createSync']> }
   taskId: string
   mode: 'account' | 'zone'
   completed: Set<string>
@@ -54,9 +54,11 @@ export async function runScheduledTasks(
   budget: Budget,
   d1Budget: Budget,
 ): Promise<void> {
-  const families: Family[] = definitions.map(definition => ({ definition,
-    taskId: definition.manifest.sync?.taskId ?? definition.createSync(deps).taskId,
-    mode: definition.manifest.sync?.scope ?? 'account', completed: new Set(), touched: new Map() }))
+  const families: Family[] = definitions.flatMap(definition => {
+    const { createSync } = definition, sync = definition.manifest.sync
+    return sync === undefined || createSync === undefined ? [] : [{ definition: { ...definition, createSync },
+      taskId: sync.taskId, mode: sync.scope, completed: new Set<string>(), touched: new Map<string, number>() }]
+  })
   let ordinal = 0
   async function choose(family: Family): Promise<Candidate | undefined> {
     if (d1Budget.remaining < SYNC_LIMITS.startD1 + SYNC_LIMITS.pageD1 + SYNC_LIMITS.finishD1 + 1) return undefined

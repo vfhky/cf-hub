@@ -13,7 +13,7 @@ import { textContrast, browserZoom, pressKey } from './accessibility.mjs'
 import { loadReadonlyAccounts, withReadonlyToken, runReadonlyWorkspace } from './readonly.mjs'
 
 async function contracts() {
-  const output = await build({ stdin: { contents: `export {zoneManifest} from './src/modules/zone/manifest'; export {dnsManifest} from './src/modules/dns/manifest'; export {workersDomainManifest} from './src/modules/workers-domain/manifest'; export {encodeSyncScope} from './src/sync/scope'; export {WORKSPACE_PAGE_SIZE, SYNC_LIMITS} from './src/config'; export {CF_API_BASE} from './src/integrations/cf/client'; export {parseOffsetPage} from './src/integrations/cf/pagination'; export {parseZoneResult, joinNs} from './src/modules/zone/shared'; export {parseDnsRecord} from './src/modules/dns/schema';`, resolveDir: process.cwd() }, bundle: true, write: false, format: 'esm', platform: 'neutral' })
+  const output = await build({ stdin: { contents: `export {zoneManifest} from './src/modules/zone/manifest'; export {dnsManifest} from './src/modules/dns/manifest'; export {workersDomainManifest} from './src/modules/workers-domain/manifest'; export {WORKSPACE_PAGE_SIZE, DEFAULT_LIVE_READ_LIMITS} from './src/config'; export {buildNavigation} from './src/views/navigation'; export {parseWorkerDomainResult} from './src/integrations/cf/resources'; export {CF_API_BASE} from './src/integrations/cf/client'; export {parseOffsetPage} from './src/integrations/cf/pagination'; export {parseZoneResult, joinNs} from './src/modules/zone/shared'; export {parseDnsRecord} from './src/modules/dns/schema';`, resolveDir: process.cwd() }, bundle: true, write: false, format: 'esm', platform: 'neutral' })
   return import(`data:text/javascript;base64,${Buffer.from(output.outputFiles[0].text).toString('base64')}`)
 }
 export async function launchAcceptance(options) {
@@ -51,7 +51,15 @@ export async function launchAcceptance(options) {
     report.postResponses = []
     browser.on('Network.requestWillBeSent', event => {
       if (event.redirectResponse && posted.has(event.requestId)) { report.postResponses.push({ method: 'POST', status: event.redirectResponse.status, sync: posted.get(event.requestId) }); posted.delete(event.requestId) }
-      if (event.request.method === 'POST') posted.set(event.requestId, new URL(event.request.url).pathname.endsWith('/sync'))
+      if (event.request.method === 'POST') {
+        posted.set(event.requestId, new URL(event.request.url).pathname.endsWith('/sync'))
+        if (new URL(event.request.url).pathname === '/setup') {
+          const fields = new URLSearchParams(event.request.postData ?? '')
+          report.setupSubmission = { contentType: Object.entries(event.request.headers).find(([name]) => name.toLowerCase() === 'content-type')?.[1],
+            usernamePresent: Boolean(fields.get('username')), passwordPresent: Boolean(fields.get('password')), confirmationPresent: Boolean(fields.get('password_confirm')),
+            passwordsMatch: fields.get('password') === fields.get('password_confirm') }
+        }
+      }
     })
     browser.on('Network.responseReceived', event => { if (posted.has(event.requestId)) { report.postResponses.push({ method: 'POST', status: event.response.status, sync: posted.get(event.requestId) }); posted.delete(event.requestId) } })
     await browser.call('Page.addScriptToEvaluateOnNewDocument', { source: `window.__acceptanceViolations=[];document.addEventListener('securitypolicyviolation',e=>window.__acceptanceViolations.push(e.violatedDirective))` })
@@ -65,7 +73,7 @@ export async function launchAcceptance(options) {
     await browser.submit('form[action="/login"]', { username: 'acceptance-admin', password })
     check('login_dashboard', await browser.evaluate(`location.pathname==='/dashboard'`))
     const nav = await browser.evaluate(`Array.from(document.querySelectorAll('nav[aria-label="主导航"] a')).map(a=>new URL(a.href).pathname)`)
-    check('seven_registered_categories', nav.length === 7 && new Set(nav).size === 7)
+    check('five_registered_categories', nav.length === 5 && new Set(nav).size === 5 && JSON.stringify(nav) === JSON.stringify(runtime.buildNavigation().map(item => item.prefix)))
     for (const path of nav) {
       stage = 'category_get'
       const calls = trace.length
@@ -82,33 +90,32 @@ export async function launchAcceptance(options) {
     }
     const accounts = await rows('SELECT id, name, cf_account_id FROM accounts ORDER BY cf_account_id')
     check(options.mode === 'fixture' ? 'two_accounts_encrypted' : 'readonly_accounts_encrypted', accounts.length === inputAccounts.length && (await rows('SELECT token_cipher, nonce FROM accounts')).every(account => account.token_cipher && account.nonce && !FIXTURE_ACCOUNTS.some(fixture => account.token_cipher.includes(fixture.token))))
-    const sync = async (path, manifest, accountId, zoneId, expected = 'ok') => {
-      stage = `sync_${manifest.id}_${expected}_run`
-      const scope = runtime.encodeSyncScope({ accountId, ...(zoneId ? { zoneId } : {}) })
-      const previous = (await rows('SELECT id, last_attempt_at FROM sync_runs WHERE task = ? AND scope_key = ? ORDER BY rowid DESC LIMIT 1', manifest.sync.taskId, scope))[0]
-      await browser.navigate(path)
-      await browser.submit(`form[method="post"][action*="/sync"]`)
-      const run = await waitFor(async () => {
-        const current = (await rows('SELECT id, status, last_attempt_at, next_attempt_at FROM sync_runs WHERE task = ? AND scope_key = ? ORDER BY rowid DESC LIMIT 1', manifest.sync.taskId, scope))[0]
-        const matches = current && (expected === 'ok-or-failed' ? ['ok', 'failed'].includes(current.status) : current.status === expected)
-        return matches && (current.id !== previous?.id || current.last_attempt_at !== previous?.last_attempt_at) && (current.status !== 'partial' || current.next_attempt_at) ? current : null
-      })
-      await browser.navigate(path)
-      check(`sync_${manifest.id}_${run.status}`, expected === 'ok-or-failed' ? ['ok', 'failed'].includes(run.status) : run.status === expected)
-      return run
+    const noResourceCache = async () => {
+      for (const table of ['zones', 'dns_records', 'worker_domains', 'sync_runs']) check(`live_${table}_empty`, (await rows(`SELECT COUNT(*) AS count FROM ${table}`))[0].count === 0)
     }
+    await noResourceCache()
     if (options.mode === 'readonly') {
-      await runReadonlyWorkspace({ browser, rows, sync, runtime, outbound, options, accounts, inputAccounts, check, report, root, mark: value => { stage = value }, countRequests: () => trace.length })
+      await runReadonlyWorkspace({ browser, rows, runtime, outbound, options, accounts, inputAccounts, check, report, root, mark: value => { stage = value }, countRequests: () => trace.length })
       check('readonly_all_cf_calls_get', trace.length > 0 && trace.every(entry => entry.method === 'GET'))
       return { root, report }
     }
     const a = accounts[0].id, b = accounts[1].id
-    const zonePath = account => `/zones?account=${encodeURIComponent(account)}`
-    const dnsPath = (zone = 'zone-a-0', extra = '') => `/dns-records${extra}?account=${encodeURIComponent(a)}&zone=${encodeURIComponent(zone)}`
-    await sync(zonePath(a), runtime.zoneManifest, a)
-    await sync(zonePath(b), runtime.zoneManifest, b)
-    const zones = await rows('SELECT * FROM zones ORDER BY zone_id')
-    check('zones_8_plus_7_complete', zones.length === 15 && zones.filter(zone => zone.account_id === a).length === 8 && zones.filter(zone => zone.account_id === b).length === 7 && zones.every(zone => zone.visibility === 'seen'))
+    const zonePath = account => `${runtime.zoneManifest.prefix}?account=${encodeURIComponent(account)}`
+    const dnsPath = (zone = 'zone-a-0', extra = '') => `${runtime.dnsManifest.prefix}${extra}?account=${encodeURIComponent(a)}&zone=${encodeURIComponent(zone)}`
+    const resourceRows = () => browser.evaluate(`document.querySelectorAll('table.resource-table tbody tr').length`)
+    await browser.navigate(zonePath(a))
+    check('zones_first_live_page_50', await resourceRows() === runtime.WORKSPACE_PAGE_SIZE)
+    check('zone_name_opens_dns', await browser.evaluate(`new URL(document.querySelector('td[data-label="Zone"] a').href).pathname===${JSON.stringify(runtime.dnsManifest.prefix)}`))
+    stage = 'zone_name_native_click'
+    await browser.click('td[data-label="Zone"] a', true)
+    check('dns_zone_navigation_group', await browser.evaluate(`location.pathname===${JSON.stringify(runtime.dnsManifest.prefix)}&&document.querySelector('nav[aria-label="主导航"] [aria-current="page"]').getAttribute('href').startsWith(${JSON.stringify(runtime.zoneManifest.prefix)})`))
+    await browser.navigate(`${zonePath(a)}&page=2`)
+    check('zones_second_live_page_5', await resourceRows() === 5)
+    await browser.navigate(zonePath(a))
+    await browser.submit('form.filters', { q: 'alpha0', status: 'active' })
+    check('zones_official_name_status_filter', await resourceRows() === 1 && (await text()).includes('alpha0.example.test'))
+    await browser.navigate(zonePath(b))
+    check('zones_second_account_7', await resourceRows() === 7 && (await text()).includes('beta0.example.test'))
     stage = 'account_switch'
     await browser.navigate(zonePath(a))
     await browser.click('#context-account')
@@ -119,9 +126,11 @@ export async function launchAcceptance(options) {
     stage = 'zone_details'
     await browser.navigate(`/zones/zone-a-0?account=${a}`)
     check('zone_details_dns_link', await browser.evaluate(`!!document.querySelector('a[href*="/dns-records"][href*="zone=zone-a-0"]')`))
-    await sync(dnsPath(), runtime.dnsManifest, a, 'zone-a-0')
-    const records = await rows('SELECT * FROM dns_records WHERE account_id = ? AND zone_id = ?', a, 'zone-a-0')
-    check('dns_two_pages_complete_json', records.length === 58 && records.every(record => JSON.stringify(JSON.parse(record.record_json)) === JSON.stringify(outbound.fixture.state.records.get('zone-a-0').find(fixture => fixture.id === record.record_id))))
+    await browser.navigate(dnsPath())
+    const records = outbound.fixture.state.records.get('zone-a-0')
+    await browser.navigate(dnsPath('zone-a-0', '/record-000'))
+    check('dns_live_detail_complete_json', await browser.evaluate(`document.querySelector('pre').textContent`) && JSON.stringify(JSON.parse(await browser.evaluate(`document.querySelector('pre').textContent`))) === JSON.stringify(records[0]))
+    await browser.navigate(dnsPath())
     check('dns_first_page_bounded', await browser.evaluate(`document.querySelectorAll('table.resource-table tbody tr').length`) === runtime.WORKSPACE_PAGE_SIZE)
     await browser.click('.pagination a', true)
     await waitFor(() => browser.evaluate(`new URL(location.href).searchParams.get('page')==='2' && document.readyState==='complete'`))
@@ -147,67 +156,139 @@ export async function launchAcceptance(options) {
       await browser.submit(post, { name: `created-${input.type.toLowerCase()}`, content: input.content, ttl: '300', ...(input.priority ? { priority: input.priority } : {}) })
       check(`dns_${input.type}_create_redirect`, await browser.evaluate(`location.pathname==='/dns-records'`))
       const record = outbound.fixture.state.records.get('zone-a-0').find(record => record.name.startsWith(`created-${input.type.toLowerCase()}.`))
-      check(`dns_${input.type}_create_cache`, !!record && (await rows('SELECT content FROM dns_records WHERE account_id=? AND zone_id=? AND record_id=?', a, 'zone-a-0', record.id))[0]?.content === input.content)
+      check(`dns_${input.type}_create_official`, !!record && record.content === input.content)
+      await browser.navigate(dnsPath('zone-a-0', `/${record.id}`))
+      check(`dns_${input.type}_create_live_detail`, (await text()).includes(record.name) && (await text()).includes(input.content.trim()))
       await browser.navigate(dnsPath('zone-a-0', `/${record.id}/edit`))
       await browser.submit(post, { content: input.updated })
-      check(`dns_${input.type}_edit_cache`, (await rows('SELECT content FROM dns_records WHERE account_id=? AND zone_id=? AND record_id=?', a, 'zone-a-0', record.id))[0]?.content === input.updated)
+      check(`dns_${input.type}_edit_official`, record.content === input.updated)
+      await browser.navigate(dnsPath('zone-a-0', `/${record.id}`))
+      check(`dns_${input.type}_edit_live_detail`, (await text()).includes(input.updated.trim()))
       await browser.navigate(dnsPath('zone-a-0', `/${record.id}/delete-confirm`))
       check(`dns_${input.type}_separate_delete_confirmation`, await browser.evaluate(`!!document.querySelector('form[action*="/delete"]')`))
       await browser.submit(post)
-      check(`dns_${input.type}_delete_cache`, (await rows('SELECT record_id FROM dns_records WHERE account_id=? AND zone_id=? AND record_id=?', a, 'zone-a-0', record.id)).length === 0)
+      check(`dns_${input.type}_delete_official`, !outbound.fixture.state.records.get('zone-a-0').some(item => item.id === record.id))
     }
+    stage = 'dns_advanced_fields'
+    const advanced = records.find(record => record.id === 'record-000')
+    const advancedFields = { comment: 'fixture-comment', tags: ['fixture:preserved'], settings: { ipv4_only: true, ipv6_only: false }, private_routing: false }
+    Object.assign(advanced, advancedFields)
+    await browser.navigate(dnsPath('zone-a-0', '/record-000/edit'))
+    await browser.submit(post, { content: '192.0.2.2' })
+    check('dns_advanced_fields_preserved', Object.entries(advancedFields).every(([key, value]) => JSON.stringify(advanced[key]) === JSON.stringify(value)) && advanced.content === '192.0.2.2')
+    await browser.navigate(dnsPath('zone-a-0', '/record-000'))
+    check('dns_advanced_fields_live_json', JSON.stringify(JSON.parse(await browser.evaluate(`document.querySelector('pre').textContent`))) === JSON.stringify(advanced))
+    stage = 'wrong_account_read'
+    const beforeWrongAccount = trace.length
+    await browser.navigate(`/zones/zone-a-0?account=${b}`)
+    check('wrong_account_zone_read_denied', trace.length === beforeWrongAccount + 1 && trace.at(-1).method === 'GET' && (await text()).includes('操作被拒绝'))
+    stage = 'dns_audit_failure'
+    await db.prepare("CREATE TRIGGER fixture_reject_success_audit BEFORE INSERT ON audit WHEN NEW.result='ok' BEGIN SELECT RAISE(ABORT, 'fixture-audit-rejected'); END").run()
+    try {
+      await browser.navigate(`${dnsPath('zone-a-1', '/new')}&type=TXT`)
+      const beforeApply = trace.length
+      const beforeSuccessfulAudits = (await rows("SELECT COUNT(*) AS count FROM audit WHERE result='ok'"))[0].count
+      await browser.submit(post, { name: 'audit-failure', content: 'fixture-applied', ttl: '300' })
+      const applied = outbound.fixture.state.records.get('zone-a-1').find(record => record.name.startsWith('audit-failure.'))
+      check('dns_cf_applied_audit_failed_no_retry', !!applied && trace.length === beforeApply + 2 && (await text()).includes('CF已应用但本地审计未完成，请核实后再操作') && (await text()).includes('请求 ID'))
+      check('dns_failed_audit_not_success', (await rows("SELECT COUNT(*) AS count FROM audit WHERE result='ok'"))[0].count === beforeSuccessfulAudits)
+    } finally { await db.prepare('DROP TRIGGER fixture_reject_success_audit').run() }
+    const applied = outbound.fixture.state.records.get('zone-a-1')[0]
+    await browser.navigate(dnsPath('zone-a-1', `/${applied.id}/delete-confirm`))
+    await browser.submit(post)
+    check('fixture_audit_failure_resource_cleanup', outbound.fixture.state.records.get('zone-a-1').length === 0)
     stage = 'dns_invalid_input'
     await browser.navigate(dnsPath('zone-a-0', '/new'))
     const beforeInvalid = trace.length
     await browser.submit(post, { name: 'invalid', content: '999.0.0.1', ttl: '300' })
-    check('dns_invalid_cf_zero_preserves_form', trace.length === beforeInvalid && await browser.evaluate(`document.querySelector('[name="content"]').value==='999.0.0.1'`))
+    check('dns_invalid_cf_zero_manual_reopen', trace.length === beforeInvalid && (await text()).includes('请求 ID') && await browser.evaluate(`!!document.querySelector('a[href*="/dns-records/new"][href*="zone=zone-a-0"]')`))
+    const beforeReadStates = await rows("SELECT * FROM operation_state WHERE operation='read'")
     outbound.fixture.state.nextFailure = { path: '/dns_records', status: 403 }
-    await sync(dnsPath(), runtime.dnsManifest, a, 'zone-a-0', 'failed')
-    check('dns_403_old_cache_visible', (await text()).includes('旧缓存') && (await rows('SELECT record_id FROM dns_records WHERE account_id=? AND zone_id=?', a, 'zone-a-0')).length === 58)
+    await browser.navigate(dnsPath())
+    check('dns_403_live_unknown_not_empty', (await text()).includes('操作被拒绝') && !(await text()).includes('本次查询为空'))
     outbound.fixture.state.nextFailure = { path: '/dns_records', status: 429 }
-    const deferred = await sync(dnsPath(), runtime.dnsManifest, a, 'zone-a-0', 'partial')
-    check('dns_429_deadline_visible', (await text()).includes(deferred.next_attempt_at))
-    const beforeRetry = trace.length
-    await browser.submit(`form[method="post"][action*="/sync"]`)
-    check('dns_retry_before_deadline_cf_zero', trace.length === beforeRetry && (await text()).includes(deferred.next_attempt_at))
-    // 只调整本次虚构D1的时间夹具；生产退避配置和CF资源不变。
-    await db.prepare('UPDATE sync_runs SET next_attempt_at=? WHERE id=?').bind(new Date(0).toISOString(), deferred.id).run()
-    await sync(dnsPath(), runtime.dnsManifest, a, 'zone-a-0')
-    await sync(dnsPath('zone-a-1'), runtime.dnsManifest, a, 'zone-a-1')
-    check('dns_full_empty_distinct', (await text()).includes('完整同步后缓存为空'))
+    const beforeRateLimit = trace.length
+    await browser.navigate(dnsPath())
+    check('dns_429_live_no_auto_retry', (await text()).includes('请求限流') && trace.length === beforeRateLimit + 2)
+    check('resource_reads_no_persistent_state', JSON.stringify(await rows("SELECT * FROM operation_state WHERE operation='read'")) === JSON.stringify(beforeReadStates))
+    await browser.navigate(dnsPath('zone-a-1'))
+    check('dns_live_empty_distinct', (await text()).includes('没有匹配的DNS记录'))
     stage = 'zone_create_pause_resume_delete'
     await browser.navigate(`/zones/new?account=${a}`)
     await browser.submit(post, { name: 'created-zone.example.test' })
     const createdZone = outbound.fixture.state.zones.find(zone => zone.name === 'created-zone.example.test')
-    check('zone_created_with_ns', !!createdZone && (await text()).includes('ns.fixture.example.test'))
+    check('zone_created_official', !!createdZone)
+    await browser.navigate(`/zones/${createdZone.id}?account=${a}`)
+    check('zone_created_with_ns', (await text()).includes('ns.fixture.example.test'))
     await browser.navigate(`${dnsPath(createdZone.id, '/new')}&type=TXT`)
     await browser.submit(post, { name: '@', content: 'fixture cascade', ttl: '300' })
-    check('fixture_zone_has_dns_before_delete', (await rows('SELECT record_id FROM dns_records WHERE account_id=? AND zone_id=?', a, createdZone.id)).length === 1)
+    check('fixture_zone_has_official_dns_before_delete', outbound.fixture.state.records.get(createdZone.id).length === 1)
     await browser.navigate(`/zones/${createdZone.id}?account=${a}`)
     await browser.submit('form[action*="/pause"]')
-    check('zone_paused', (await rows('SELECT paused FROM zones WHERE account_id=? AND zone_id=?', a, createdZone.id))[0]?.paused === 1)
+    check('zone_paused', createdZone.paused === true)
+    await browser.navigate(`/zones/${createdZone.id}?account=${a}`)
     await browser.submit('form[action*="/resume"]')
-    check('zone_resumed', (await rows('SELECT paused FROM zones WHERE account_id=? AND zone_id=?', a, createdZone.id))[0]?.paused === 0)
+    check('zone_resumed', createdZone.paused === false)
     await browser.navigate(`/zones/${createdZone.id}/delete-confirm?account=${a}`)
     const beforeName = trace.length
     await browser.submit(post, { confirm_name: 'wrong.example.test' })
-    check('zone_delete_wrong_name_cf_zero', trace.length === beforeName && (await text()).includes('名称确认不匹配'))
+    check('zone_delete_wrong_name_business_write_zero', trace.length === beforeName + 1 && trace.at(-1).method === 'GET' && (await text()).includes('名称确认不匹配'))
     await browser.click(`a[href*="/zones/${createdZone.id}/delete-confirm"]`, true)
     await browser.submit(post, { confirm_name: createdZone.name })
-    check('fixture_zone_deleted', (await rows('SELECT zone_id FROM zones WHERE account_id=? AND zone_id=?', a, createdZone.id)).length === 0)
-    check('fixture_zone_delete_dns_cascade', (await rows('SELECT record_id FROM dns_records WHERE account_id=? AND zone_id=?', a, createdZone.id)).length === 0)
+    check('fixture_zone_deleted_official', !outbound.fixture.state.zones.some(zone => zone.id === createdZone.id))
+    check('fixture_zone_official_dns_removed', !outbound.fixture.state.records.has(createdZone.id))
     stage = 'workers_create_delete'
     await browser.navigate(`/worker-domains/new?account=${a}`)
-    await browser.submit(post, { domain: 'worker.alpha0.example.test', worker_name: 'fixture-worker', zone: 'alpha0.example.test' })
-    check('workers_created', (await rows('SELECT domain FROM worker_domains WHERE account_id=?', a)).length === 1)
+    await browser.submit(post, { domain: 'worker.alpha0.example.test', worker_name: 'fixture-worker', zone: 'zone-a-0' })
+    check('workers_created_official', outbound.fixture.state.domains.get('cf-a').length === 1)
+    const beforeWrongDomain = trace.length
+    await browser.evaluate(`document.querySelector('form[action*="/delete"] [name="domain_id"]').value='wrong-id'`)
     await browser.submit(`form[action*="/delete"]`)
-    check('workers_deleted', (await rows('SELECT domain FROM worker_domains WHERE account_id=?', a)).length === 0)
+    check('workers_wrong_id_no_business_delete', trace.length === beforeWrongDomain + 1 && trace.at(-1).method === 'GET' && outbound.fixture.state.domains.get('cf-a').length === 1)
+    await browser.navigate(`/worker-domains?account=${a}`)
+    await browser.submit(`form[action*="/delete"]`)
+    check('workers_deleted_official', outbound.fixture.state.domains.get('cf-a').length === 0)
     await browser.navigate('/audit')
     check('mutation_audit_success', (await rows("SELECT action FROM audit WHERE result='ok' AND action LIKE 'dns_record.%' ")).length >= inputs.length * 3)
-    stage = 'populated_get_cf_zero'
+    stage = 'populated_pages_live'
+    await browser.call('Emulation.setScriptExecutionDisabled', { value: true })
     const beforePages = trace.length
-    for (const path of [`/dashboard?account=${a}`, `/accounts/${a}`, `/zones/zone-a-0?account=${a}`, `/worker-domains?account=${a}`, dnsPath('zone-a-0', '/record-000')]) await browser.navigate(path)
-    check('populated_get_cf_zero', trace.length === beforePages)
+    for (const path of [`/dashboard?account=${a}`, `/accounts/${a}`]) await browser.navigate(path)
+    check('local_account_ssr_cf_zero', trace.length === beforePages)
+    for (const path of [`/zones/zone-a-0?account=${a}`, `/worker-domains?account=${a}`, dnsPath('zone-a-0', '/record-000')]) await browser.navigate(path)
+    check('resource_pages_live_cf_get', trace.length > beforePages)
+    await browser.call('Emulation.setScriptExecutionDisabled', { value: false })
+    await noResourceCache()
+    stage = 'summary_shared_pool_dns_count'
+    const pendingReads = new Set(); let peakReads = 0
+    browser.on('Network.requestWillBeSent', event => {
+      if (event.type === 'Fetch') { pendingReads.add(event.requestId); peakReads = Math.max(peakReads, pendingReads.size) }
+    })
+    for (const event of ['Network.loadingFinished', 'Network.loadingFailed']) browser.on(event, params => pendingReads.delete(params.requestId))
+    await browser.navigate(`/dashboard?account=${a}`)
+    await waitFor(() => browser.evaluate(`document.querySelector('[data-live-value="zones"]').textContent.includes('55')`))
+    check('dns_initial_unqueried_after_summary', await browser.evaluate(`document.querySelector('[data-live-value="dns"]').textContent==='未查询'`))
+    await browser.click('[data-live-count]')
+    await waitFor(() => browser.evaluate(`document.querySelector('[data-live-value="dns"]').textContent.includes('完整总数：58')`))
+    check('dns_count_full_scope_55_zones', await browser.evaluate(`document.querySelector('[data-live-value="dns"]').textContent.includes('55/55')`))
+    check('one_shared_pool_max_three', peakReads >= 2 && peakReads <= runtime.DEFAULT_LIVE_READ_LIMITS.LIVE_READ_CONCURRENCY)
+    await browser.navigate(`/dashboard?account=${a}`)
+    await waitFor(() => browser.evaluate(`document.querySelector('[data-live-value="zones"]').textContent.includes('55')`))
+    outbound.fixture.state.nextFailure = { path: '/dns_records', status: 403 }
+    await browser.click('[data-live-count]')
+    await waitFor(() => browser.evaluate(`(()=>{const value=document.querySelector('[data-live-value="dns"]').textContent;return value.includes('已知小计')&&!value.includes(' — 查询中')})()`))
+    check('dns_count_unknown_not_false_complete', await browser.evaluate(`(()=>{const value=document.querySelector('[data-live-value="dns"]').textContent;return value.includes('未知Zone：1')&&!value.includes('完整总数')})()`))
+    let entered, release
+    const started = new Promise(resolve => { entered = resolve }), gate = new Promise(resolve => { release = resolve })
+    outbound.fixture.state.readGate = url => { if (url.pathname.endsWith('/dns_records')) { entered(); return gate } }
+    await browser.click('[data-live-count]'); await started
+    await browser.click('#context-account')
+    await pressKey(browser, 'ArrowDown', 'ArrowDown', 40); await pressKey(browser, 'Enter', 'Enter', 13)
+    await waitFor(() => browser.evaluate(`new URL(location.href).searchParams.get('account')===${JSON.stringify(b)}&&document.readyState==='complete'`))
+    release(); outbound.fixture.state.readGate = null
+    await waitFor(() => browser.evaluate(`document.querySelector('[data-live-value="zones"]').textContent.includes('7')`))
+    check('dns_count_account_switch_cancels_stale_render', await browser.evaluate(`!!document.querySelector('[data-live-account="${b}"]')&&!document.querySelector('[data-live-account="${a}"]')&&document.querySelector('[data-live-value="dns"]').textContent==='未查询'`))
+    await noResourceCache()
     stage = 'visual_accessibility'
     await browser.navigate(dnsPath())
     for (const width of [375, 768, 1440]) {
@@ -241,7 +322,7 @@ export async function launchAcceptance(options) {
     report.contrast = { light: lightContrast, dark: darkContrast }
     await browser.screenshot(join(root, 'fixture-dark.png'))
     stage = 'native_browser_zoom'
-    const zoom = await browserZoom(browser, join(root, 'fixture-zoom-200.png'), step => { stage = step })
+    const zoom = await browserZoom(browser, join(root, 'fixture-zoom-200.png'), step => { stage = step }, values => { report.nativeZoom = values })
     check('native_browser_zoom_200_no_overflow', !zoom.overflow && zoom.width <= 760)
     await browser.navigate(dnsPath())
     await pressKey(browser, 'Tab', 'Tab', 9)
@@ -265,7 +346,12 @@ export async function launchAcceptance(options) {
     await browser.navigate(`${dnsPath('zone-a-0', '/new')}&type=TXT`)
     await browser.submit(post, { name: 'no-js', content: 'native form', ttl: '300' })
     const nativeRecord = outbound.fixture.state.records.get('zone-a-0').find(record => record.name.startsWith('no-js.'))
-    check('no_js_dns_create_native_form', await browser.evaluate(`location.pathname==='/dns-records'`) && !!nativeRecord && nativeRecord.type === 'TXT' && nativeRecord.content === 'native form' && (await rows('SELECT record_id FROM dns_records WHERE account_id=? AND zone_id=? AND content=?', a, 'zone-a-0', 'native form'))[0]?.record_id === nativeRecord.id)
+    check('no_js_dns_create_native_form', await browser.evaluate(`location.pathname==='/dns-records'`) && !!nativeRecord && nativeRecord.type === 'TXT' && nativeRecord.content === 'native form')
+    await browser.navigate(`/accounts/${a}/summary`)
+    check('no_js_account_summary_get', (await text()).includes('55') && (await text()).includes('DNS尚未统计'))
+    await browser.navigate(dnsPath('zone-a-0', '/count'))
+    check('no_js_dns_count_get', (await text()).includes(`共 ${outbound.fixture.state.records.get('zone-a-0').length} 条`))
+    await noResourceCache()
     await browser.call('Emulation.setScriptExecutionDisabled', { value: false })
     check('fixture_trace_no_remote_cf_write', trace.every(entry => ['GET','POST','PATCH','PUT','DELETE','OTHER'].includes(entry.method) && Number.isInteger(entry.status)))
     report.excluded.push('真实只读账号清单尚未执行')

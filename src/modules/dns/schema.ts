@@ -124,16 +124,16 @@ function field(form: FormData, key: string, fallback?: string): string {
   if (typeof value !== 'string') throw new DnsValidationError()
   return value
 }
-export function parseDnsInput(form: FormData, zoneName: string, current?: DnsRecord): DnsInput {
+function inputFields(form: FormData, current?: DnsRecord): DnsInput {
   if (current && dnsReadonlyReason(current) !== null) throw new DnsValidationError()
   const type = field(form, 'type', current?.type)
   if (!writableType(type) || (current && type !== current.type)) throw new DnsValidationError()
-  const name = normalizeDnsName(field(form, 'name'), zoneName)
+  const name = field(form, 'name').trim()
+  if (name !== '@') asciiName(name)
   let content = field(form, 'content')
   if (type !== 'TXT') content = content.trim()
   if ((type === 'A' && !ipv4(content)) || (type === 'AAAA' && !ipv6(content))) throw new DnsValidationError()
   if (type === 'CNAME' || type === 'MX') content = asciiName(content, true)
-  if (type === 'CNAME' && content === name) throw new DnsValidationError()
   const rawTtl = field(form, 'ttl')
   if (!/^\d+$/.test(rawTtl)) throw new DnsValidationError()
   const ttl = Number(rawTtl)
@@ -150,6 +150,22 @@ export function parseDnsInput(form: FormData, zoneName: string, current?: DnsRec
     if (!/^\d+$/.test(rawPriority) || !integer(Number(rawPriority), 0, 65535)) throw new DnsValidationError()
     input.priority = Number(rawPriority)
   }
+  return input
+}
+
+/** 无需读取Zone即可拒绝非法字段；确认身份不是授权或全字段版本锁。 */
+export function validateDnsForm(form: FormData, action: 'create' | 'update' | 'delete'): void {
+  if (action !== 'delete') inputFields(form)
+  if (action !== 'create') {
+    const type = field(form, 'expected_type'), name = field(form, 'expected_name')
+    if (!/^[A-Z][A-Z0-9]*$/.test(type)) throw new DnsValidationError()
+    asciiName(name)
+  }
+}
+export function parseDnsInput(form: FormData, zoneName: string, current?: DnsRecord): DnsInput {
+  const input = inputFields(form, current)
+  input.name = normalizeDnsName(input.name, zoneName)
+  if (input.type === 'CNAME' && input.content === input.name) throw new DnsValidationError()
   return input
 }
 

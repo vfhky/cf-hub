@@ -403,9 +403,10 @@ describe('Origin 校验：跨站变更请求被拒（spec §7.5）', () => {
   })
 
   it('同源 + 双提交 token 一致 → 放行（403 不能误伤正常提交）', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({
-      success: true, result: { id: 'zone_new', name: 'new.example.com', status: 'pending', paused: false },
-    })))
+    vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const result = { id: 'zone_new', name: 'new.example.com', account: { id: 'cf-acct-one' }, status: 'pending', paused: false }
+      return jsonResponse({ success: true, result: init?.method === 'POST' ? result : [result] })
+    }))
     const res = await post(
       '/zones',
       new URLSearchParams({ name: 'new.example.com', account: ACCT_A, confirm_token: createForm.token }),
@@ -414,7 +415,8 @@ describe('Origin 校验：跨站变更请求被拒（spec §7.5）', () => {
     expect(res.status).toBe(302)
     expect(res.headers.get('location')).toBe(`/zones?account=${ACCT_A}`)
     expect(await (await get(res.headers.get('location')!)).text()).toContain('new.example.com')
-    expect(await query(env.DB, "SELECT zone_id FROM zones WHERE zone_id = 'zone_new'")).toHaveLength(1)
+    expect(await query(env.DB, "SELECT zone_id FROM zones WHERE zone_id = 'zone_new'")).toHaveLength(0)
+    expect(await query(env.DB, "SELECT action, result FROM audit WHERE action='zone.create'")).toEqual([{ action: 'zone.create', result: 'ok' }])
   })
 
   it('同源但双提交 token 缺失 → 拒绝（Origin 过了不等于 CSRF 过了）', async () => {
@@ -549,9 +551,11 @@ describe('错误响应统一脱敏（spec §7.5）', () => {
 
 describe('DNS 内容按不可信输入处理（spec §7.5）', () => {
   it('zone 名里的 <script> 在页面与响应体里都被转义', async () => {
-    const page = await (await get('/zones')).text()
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ success: true, result: [{ id: 'zone_xss', name: XSS_ZONE, account: { id: 'cf-acct-one' }, paused: false }] })))
+    const page = await (await get(`/zones?account=${ACCT_A}`)).text()
     expect(page).not.toContain(XSS_ZONE)
     expect(page).toContain('&lt;script&gt;')
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ success: false, errors: [] }, 403)))
 
     const res = await post(
       '/zones',

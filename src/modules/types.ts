@@ -6,6 +6,7 @@ import type { Budget } from '../services/budget'
 import type { MutationRequest, MutationOutcome, MutationResult } from '../services/mutation'
 import type { SyncCursor } from '../sync/cursor'
 import type { CfError } from '../integrations/cf/errors'
+import type { CfReadRequest } from '../integrations/cf/read'
 import type { SyncCacheTarget } from '../services/cache-identity'
 import type { PaginationProof } from '../integrations/cf/pagination'
 import type { OperationResult } from '../services/operation-state'
@@ -20,7 +21,9 @@ export interface ModuleManifest {
   routes: readonly RouteDef[]
   auditEvents: readonly string[]
   sync?: { taskId: string; scope: 'account' | 'zone' }
+  syncHistory?: { taskId: string; scope: 'account' | 'zone' }
   navigation?: { label: string; icon: string; order: number }
+  navigationGroup?: string
 }
 export interface SyncTaskDef {
   taskId: string
@@ -51,12 +54,14 @@ export interface ModuleSyncDeps {
 }
 export interface ModuleRouteDeps {
   db: ReadPrepareDb
+  readCf: CfReadRequest
+  dnsCountPageSize: number
   cfRequest: (account: CfAccount, path: string, init?: RequestInit) => Promise<Response | CfError>
   mutate: (req: ModuleMutationRequest, apply: ModuleMutationApply) => Promise<MutationResult>
-  scheduleSync: (ctx: Pick<ExecutionContext, 'waitUntil'>, scope?: SyncScope) => Promise<'queued' | 'busy' | 'budget_insufficient' | 'deferred'>
+  scheduleSync?: (ctx: Pick<ExecutionContext, 'waitUntil'>, scope?: SyncScope) => Promise<'queued' | 'busy' | 'budget_insufficient' | 'deferred'>
 }
 export interface ModuleDefinition {
   manifest: ModuleManifest
   createRoutes: (deps: ModuleRouteDeps) => Hono<AppEnv>
-  createSync: (deps: ModuleSyncDeps, scope?: SyncScope) => SyncTaskDef
+  createSync?: (deps: ModuleSyncDeps, scope?: SyncScope) => SyncTaskDef
 }

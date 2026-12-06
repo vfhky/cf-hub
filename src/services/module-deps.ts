@@ -8,7 +8,8 @@ import { runSync } from '../sync/runner'
 import { acquireLock, releaseLock } from '../sync/lock'
 import { assertSyncScope } from '../sync/scope'
 import { readActiveSyncRun } from '../sync/run-state'
-import { SYNC_LIMITS } from '../config'
+import { SYNC_LIMITS, DEFAULT_LIVE_READ_LIMITS, type Config } from '../config'
+import { createCfReadRequest } from '../integrations/cf/read'
 
 export function createModuleSyncDeps(db: D1Database, key: CryptoKey): ModuleSyncDeps {
   return {
@@ -17,10 +18,22 @@ export function createModuleSyncDeps(db: D1Database, key: CryptoKey): ModuleSync
   }
 }
 
-export function createModuleRouteDeps(db: D1Database, key: CryptoKey, budget: Budget, d1Budget: Budget, definition: ModuleDefinition): ModuleRouteDeps {
-  const syncDeps = createModuleSyncDeps(db, key)
+export function createLiveReadDeps(db: D1Database, key: CryptoKey, budget: Budget,
+  limits: Pick<Config, 'CF_READ_TIMEOUT_MS' | 'DNS_COUNT_PAGE_SIZE'>): Pick<ModuleRouteDeps, 'db' | 'readCf' | 'dnsCountPageSize'> {
   return {
-    db: syncDeps.db,
+    db: createReadPrepareDb(db),
+    readCf: createCfReadRequest((account, path, init) => cfRequestResult(db, key, account, path, budget, init), limits.CF_READ_TIMEOUT_MS),
+    dnsCountPageSize: limits.DNS_COUNT_PAGE_SIZE,
+  }
+}
+
+export function createModuleRouteDeps(db: D1Database, key: CryptoKey, budget: Budget, d1Budget: Budget, definition: ModuleDefinition,
+  limits: Pick<Config, 'CF_READ_TIMEOUT_MS' | 'DNS_COUNT_PAGE_SIZE'> = DEFAULT_LIVE_READ_LIMITS): ModuleRouteDeps {
+  const syncDeps = createModuleSyncDeps(db, key)
+  const { createSync } = definition
+  const sync = definition.manifest.sync
+  return {
+    ...createLiveReadDeps(db, key, budget, limits),
     cfRequest: (account, path, init) => syncDeps.cfRequest(account, path, budget, init),
     mutate: (req, apply) => runMutation({ ...req, db }, async () => {
       if (req.minimumCfCalls !== undefined && (!Number.isSafeInteger(req.minimumCfCalls) || req.minimumCfCalls < 1
@@ -28,10 +41,10 @@ export function createModuleRouteDeps(db: D1Database, key: CryptoKey, budget: Bu
       const outcome = await apply({ db: syncDeps.db }, req)
       return { ...outcome, statements: outcome.statements.map(value => compileStatement(db, value)) }
     }),
-    scheduleSync: async (ctx, scope = {}) => {
+    scheduleSync: sync === undefined || createSync === undefined ? undefined : async (ctx, scope = {}) => {
       if (d1Budget.remaining < SYNC_LIMITS.startD1 + SYNC_LIMITS.pageD1 + SYNC_LIMITS.finishD1 + SYNC_LIMITS.manualResponseD1) return 'budget_insufficient'
-      await assertSyncScope(db, scope, definition.manifest.sync?.scope === 'zone')
-      const task = definition.createSync(syncDeps, scope)
+      await assertSyncScope(db, scope, sync.scope === 'zone')
+      const task = createSync(syncDeps, scope)
       if (budget.remaining < (task.minimumCfCalls ?? 1)) return 'budget_insufficient'
       const lockOwner = crypto.randomUUID()
       if (!await acquireLock(db, lockOwner)) return 'busy'

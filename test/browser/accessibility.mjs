@@ -20,7 +20,7 @@ export async function textContrast(browser) {
     return {passed:minimum>=4.5&&checked>0,checked,minimum};
   })()`)
 }
-export async function browserZoom(browser, screenshotPath, mark = () => {}) {
+export async function browserZoom(browser, screenshotPath, mark = () => {}, observe = () => {}) {
   const exec = promisify(execFile)
   mark('zoom_clear_metrics')
   await browser.call('Emulation.clearDeviceMetricsOverride')
@@ -46,13 +46,16 @@ export async function browserZoom(browser, screenshotPath, mark = () => {}) {
   if ((await exec('xdotool', ['getwindowpid', window])).stdout.trim() !== String(browser.pid)) throw new Error('验收Chrome窗口归属无效')
   mark('zoom_window_activate')
   await exec('xdotool', ['windowactivate', '--sync', window])
+  const focusedWindow = (await exec('xdotool', ['getwindowfocus'])).stdout.trim()
+  const focusOwned = /^\d+$/.test(focusedWindow) && (await exec('xdotool', ['getwindowpid', focusedWindow])).stdout.trim() === String(browser.pid)
   mark('zoom_reset_initial')
   await exec('xdotool', ['key', '--window', window, '--clearmodifiers', 'ctrl+0'])
   const initial = await browser.evaluate('devicePixelRatio')
   mark('zoom_apply_keys')
   await exec('xdotool', ['key', '--window', window, '--clearmodifiers', ...Array(5).fill('ctrl+plus')])
   mark('zoom_observe_200')
-  await waitFor(() => browser.evaluate(`Math.abs(devicePixelRatio/${initial}-2)<.01`))
+  try { await waitFor(() => browser.evaluate(`Math.abs(devicePixelRatio/${initial}-2)<.01`)) }
+  finally { observe({ initial, final: await browser.evaluate('devicePixelRatio'), focusOwned }) }
   const zoom = await browser.evaluate('({ ratio:devicePixelRatio, width:innerWidth, overflow:document.documentElement.scrollWidth>innerWidth })')
   if (screenshotPath) await browser.screenshot(screenshotPath)
   await exec('xdotool', ['key', '--window', window, '--clearmodifiers', 'ctrl+0'])

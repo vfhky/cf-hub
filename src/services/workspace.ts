@@ -8,7 +8,6 @@ export interface Page<T> { rows: T[]; total: number; page: number; pageSize: typ
 export interface ResourceFilters { accountId?: string; q?: string; status?: string; page?: number }
 export interface SyncFilters { accountId?: string; task?: string; status?: string; page?: number }
 export interface AuditFilters { accountId?: string; action?: string; result?: string; page?: number }
-export interface AccountOverview extends AccountRow { zoneCount: number; workerDomainCount: number; dnsRecordCount: number }
 export interface WorkspaceSyncRun {
   id: string; task: string; scope_key: string; status: string; cursor: string | null;
   started_at: string | null; finished_at: string | null; last_attempt_at: string | null; next_attempt_at: string | null
@@ -19,9 +18,6 @@ export class WorkspaceContextError extends Error {
   constructor() { super('目标不存在或归属不符'); this.name = 'WorkspaceContextError' }
 }
 const ACCOUNT_FIELDS = 'accounts.id, accounts.name, accounts.cf_account_id, accounts.scopes, accounts.scopes_probed_at'
-const ACCOUNT_COUNTS = `(SELECT COUNT(*) FROM zones WHERE account_id = accounts.id) AS zoneCount,
-  (SELECT COUNT(*) FROM worker_domains WHERE account_id = accounts.id) AS workerDomainCount,
-  (SELECT COUNT(*) FROM dns_records WHERE account_id = accounts.id) AS dnsRecordCount`
 
 export function submittedAccountId(submitted: unknown, urlAccount?: string): string | null {
   if (typeof submitted !== 'string' || submitted === '' || (urlAccount !== undefined && urlAccount !== submitted)) return null
@@ -80,21 +76,17 @@ export function listWorkspaceWorkerDomains(db: Db, filters: ResourceFilters = {}
   return pageQuery(db, 'account_id, domain, domain_id, worker_name, zone, status', 'worker_domains', where, args,
     'domain COLLATE NOCASE, account_id, domain', filters.page)
 }
-export function listWorkspaceAccounts(db: Db, page = 1, accountId?: string): Promise<Page<AccountOverview>> {
-  return pageQuery(db, `${ACCOUNT_FIELDS}, ${ACCOUNT_COUNTS}`, 'accounts', accountId === undefined ? [] : ['accounts.id = ?'],
+export function listWorkspaceAccounts(db: Db, page = 1, accountId?: string): Promise<Page<AccountRow>> {
+  return pageQuery(db, ACCOUNT_FIELDS, 'accounts', accountId === undefined ? [] : ['accounts.id = ?'],
     accountId === undefined ? [] : [accountId], 'accounts.name COLLATE NOCASE, accounts.id', page)
 }
-export interface OverviewTotals { accounts: number; zones: number; workerDomains: number; dnsRecords: number }
+export interface OverviewTotals { accounts: number }
 export async function loadOverviewTotals(db: Db, accountId?: string): Promise<OverviewTotals> {
-  const scope = accountId === undefined ? '' : ' WHERE account_id = ?'
-  return (await query<OverviewTotals>(db, `SELECT
-    (SELECT COUNT(*) FROM accounts${accountId === undefined ? '' : ' WHERE id = ?'}) AS accounts,
-    (SELECT COUNT(*) FROM zones${scope}) AS zones,
-    (SELECT COUNT(*) FROM worker_domains${scope}) AS workerDomains,
-    (SELECT COUNT(*) FROM dns_records${scope}) AS dnsRecords`, ...(accountId === undefined ? [] : [accountId, accountId, accountId, accountId])))[0]!
+  return (await query<OverviewTotals>(db, `SELECT COUNT(*) AS accounts FROM accounts${accountId === undefined ? '' : ' WHERE id = ?'}`,
+    ...(accountId === undefined ? [] : [accountId])))[0]!
 }
-export async function loadAccountOverview(db: Db, accountId: string): Promise<AccountOverview | undefined> {
-  return (await query<AccountOverview>(db, `SELECT ${ACCOUNT_FIELDS}, ${ACCOUNT_COUNTS} FROM accounts WHERE accounts.id = ?`, accountId))[0]
+export async function loadAccountOverview(db: Db, accountId: string): Promise<AccountRow | undefined> {
+  return (await query<AccountRow>(db, `SELECT ${ACCOUNT_FIELDS} FROM accounts WHERE accounts.id = ?`, accountId))[0]
 }
 /** 一页账号加当前目标/资源页归属账号；一次有界查询保留深链接和资源展示名。 */
 export async function loadWorkspaceAccounts(db: Db, selected?: string, resourceAccountIds: readonly string[] = []): Promise<AccountRow[]> {

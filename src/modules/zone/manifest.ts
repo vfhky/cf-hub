@@ -21,7 +21,7 @@ export const ZONE_ROUTES = {
 export const zoneManifest: ModuleManifest = {
   id: 'zone', prefix: '/zones',
   requiresScopes: [...CF_SCOPES.zone.read, ...CF_SCOPES.zone.write],
-  sync: { taskId: ZONE_SYNC_TASK_ID, scope: 'account' },
+  syncHistory: { taskId: ZONE_SYNC_TASK_ID, scope: 'account' },
   navigation: { label: '域名管理', icon: 'globe', order: 30 },
   routes: Object.values(ZONE_ROUTES), auditEvents: ZONE_AUDIT_EVENTS,
 }

@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, inject, it } from 'vitest'
 import { applyD1Migrations, env } from 'cloudflare:test'
 import { exec, query } from '../src/db/client'
 
-const migrations = inject('migrations')
+// 旧缓存迁移契约单独验证；实时证据迁移由 live-write-migration.test.ts 覆盖。
+const migrations = inject('migrations').filter(item => item.name < '0008')
 const legacyCursor = '{"version":1,"accounts":["a","b"],"accountIndex":0,"page":2}'
 
 beforeEach(async () => {

@@ -11,6 +11,7 @@ import { SYNC_LIMITS } from '../../src/config'
 import { Budget } from '../../src/services/budget'
 import { withD1Budget } from '../../src/services/d1-budget'
 import { loadWorkspaceZone, loadWorkspaceAccounts, listWorkspaceDnsRecords, readWorkspaceOperations } from '../../src/services/workspace'
+import { legacySyncDeps } from '../helpers/legacy-sync'
 import { readActiveSyncRun } from '../../src/sync/run-state'
 
 const migrations = inject('migrations')
@@ -25,7 +26,7 @@ async function post(path: string, values: Record<string, string> = {}, valid = t
   const confirmation = /cfhub-confirm=([^;]+)/.exec(page.headers.get('set-cookie') ?? '')?.[1] ?? ''
   return worker.fetch(new Request(`https://dns-workspace.example.test${path}`, { method: 'POST',
     headers: { cookie: `${cookie}; cfhub-confirm=${confirmation}`, origin: 'https://dns-workspace.example.test' },
-    body: new URLSearchParams({ account: 'a', zone: 'x', ...(valid ? { confirm_token: token } : {}), ...values }),
+    body: new URLSearchParams({ account: 'a', zone: 'x', expected_type: values.type ?? 'A', expected_name: 'www.x.example.test', ...(valid ? { confirm_token: token } : {}), ...values }),
   }), env, createExecutionContext())
 }
 const inputs = [
@@ -54,6 +55,7 @@ function upstream(current = rawRecord(), options: { owner?: string; recordId?: s
       const payload = JSON.parse(String(init.body))
       return cf({ ...current, ...payload, id: init.method === 'POST' ? 'created' : 'same', ...options.responseFields })
     }
+    if (pathname.endsWith('/dns_records')) return cf([current])
     return cf({ ...current, id: options.recordId ?? current.id })
   })
 }
@@ -70,21 +72,19 @@ beforeEach(async () => {
     await exec(env.DB, 'INSERT INTO accounts (id, name, cf_account_id, token_cipher, nonce) VALUES (?, ?, ?, ?, ?)', account, `${account}-账号`, `cf-${account}`, sealed.cipher, sealed.nonce)
     for (const zone of ['x', 'y']) await exec(env.DB, "INSERT INTO zones (account_id, zone_id, name, status) VALUES (?, ?, ?, 'active')", account, zone, `${zone}.example.test`)
   }
-  vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('普通DNS页面不得访问CF') }))
+  vi.stubGlobal('fetch', upstream())
 })
 afterEach(() => vi.unstubAllGlobals())
 
 describe('DNS真实SSR与只读上下文', () => {
-  it('七类导航从真实注册表产生；无目标DNS页只显示选择器', async () => {
+  it('无目标DNS页转向统一域名入口，不读取CF', async () => {
     const response = await get('/dns-records')
-    const html = await response.text()
-    expect(response.status).toBe(200)
-    expect(html).toContain('先选择账号和域名')
-    expect(html).toContain('href="/dns-records?account=a&amp;zone=x"')
-    expect(html).toContain('aria-label="主导航"')
+    expect(response.status).toBe(302)
+    expect(response.headers.get('location')).toBe('/zones')
     expect(vi.mocked(fetch)).not.toHaveBeenCalled()
+    expect(await (await get('/zones')).text()).toContain('aria-label="主导航"')
   })
-  it('detail/edit/delete-confirm按账号+Zone+记录定位，普通GET不实时CF', async () => {
+  it('detail/edit/delete-confirm按官方账号+Zone+记录定位，不读取旧记录', async () => {
     await seedRecord(); await seedRecord('b', 'x', { name: 'foreign-b.example.test' }); await seedRecord('a', 'y', { name: 'foreign-y.example.test' })
     for (const path of ['/dns-records?account=a&zone=x', '/dns-records/same?account=a&zone=x', '/dns-records/same/edit?account=a&zone=x', '/dns-records/same/delete-confirm?account=a&zone=x']) {
       const response = await get(path), html = await response.text()
@@ -94,17 +94,21 @@ describe('DNS真实SSR与只读上下文', () => {
       expect(html).not.toContain('foreign-y.example.test')
       expect(html).not.toContain('fixture-cf-token-not-a-real-credential')
     }
-    expect(vi.mocked(fetch)).not.toHaveBeenCalled()
+    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(8)
   })
-  it.each(['/dns-records/same?account=b&zone=x', '/dns-records/same?account=a&zone=y', '/dns-records/same?account=a', '/dns-records?account=a&zone=foreign'])('越界或缺上下文%s返回固定404，不泄漏记录', async path => {
+  it.each(['/dns-records/same?account=b&zone=x', '/dns-records/same?account=a&zone=y', '/dns-records/same?account=a', '/dns-records?account=a&zone=foreign'])('越界或缺上下文%s拒绝目标，不泄漏记录', async path => {
     await seedRecord()
     const response = await get(path)
-    expect(response.status).toBe(404)
-    expect(await response.text()).not.toContain('www.x.example.test')
-    expect(vi.mocked(fetch)).not.toHaveBeenCalled()
+    const missing = path === '/dns-records/same?account=a'
+    expect(response.status).toBe(missing ? 404 : 200)
+    const html = await response.text()
+    expect(html).not.toContain('www.x.example.test')
+    if (missing) expect(vi.mocked(fetch)).not.toHaveBeenCalled()
+    else { expect(html).toContain('响应校验失败'); expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1) }
   })
   it('只读未知类型保留结构化数据并转义，不出现编辑/删除表单', async () => {
-    await seedRecord('a', 'x', { type: 'SRV', content: null, data: { target: '<script>fixture</script>', port: 443 } })
+    const current = await seedRecord('a', 'x', { type: 'SRV', content: null, data: { target: '<script>fixture</script>', port: 443 } })
+    vi.stubGlobal('fetch', upstream(current))
     const html = await (await get('/dns-records/same?account=a&zone=x')).text()
     expect(html).toContain('未返回')
     expect(html).toContain('&lt;script&gt;')
@@ -113,7 +117,15 @@ describe('DNS真实SSR与只读上下文', () => {
     expect(html).not.toContain('/same/delete-confirm')
   })
   it('列表稳定每页50条，类型/名称筛选和分页保留三元上下文', async () => {
-    for (let i = 0; i < 57; i++) await seedRecord('a', 'x', { id: `r${i}`, name: `n${String(i).padStart(3, '0')}.x.example.test` })
+    const records = Array.from({ length: 57 }, (_, i) => rawRecord({ id: `r${i}`, name: `n${String(i).padStart(3, '0')}.x.example.test` }))
+    const detail = upstream()
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input))
+      if (!url.pathname.endsWith('/dns_records')) return detail(input, init)
+      const rows = records.filter(record => !url.searchParams.get('name.contains') || record.name.includes(url.searchParams.get('name.contains')!))
+      const start = (Number(url.searchParams.get('page')) - 1) * 50
+      return cf(rows.slice(start, start + 50))
+    }))
     const html = await (await get()).text()
     expect((html.match(/<tr>/g) ?? []).length - 1).toBe(50)
     expect(html).toContain('zone=x&amp;page=2')
@@ -126,24 +138,27 @@ describe('DNS真实SSR与只读上下文', () => {
   it('Zone列表的旧拒绝标签不能冒充当前Zone的DNS读取已被拒绝', async () => {
     await exec(env.DB, "UPDATE accounts SET scopes='missing:Zone:Read', scopes_probed_at='2026-12-01T00:00:00Z' WHERE id='a'")
     const html = await (await get()).text()
-    expect(html).toContain('尚未完成同步')
+    expect(html).toContain('本次查询成功')
     expect(html).not.toContain('Token 缺 Zone:Read')
-    expect(vi.mocked(fetch)).not.toHaveBeenCalled()
+    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(2)
   })
-  it('未知、进行中、最近失败旧缓存、完整同步空状态分别展示', async () => {
-    expect(await (await get()).text()).toContain('尚未完成同步')
+  it('历史同步进行中、旧失败、旧成功不冒充当前官方查询证据', async () => {
+    expect(await (await get()).text()).toContain('本次查询成功')
     await exec(env.DB, `INSERT INTO sync_runs (id, task, scope_key, status, cursor) VALUES ('dns-running', 'syncDnsRecords', '["a","x"]', 'partial', ?)`, JSON.stringify(createSyncCursor(['a'])))
-    expect(await (await get()).text()).toContain('等待续跑')
+    expect(await (await get()).text()).not.toContain('等待续跑')
     await exec(env.DB, "DELETE FROM sync_runs WHERE id='dns-running'")
     await seedRecord()
     await exec(env.DB, `INSERT INTO operation_state (module, account_id, scope_id, zone_id, operation, result, kind, stage, http_status, checked_at)
       VALUES ('dns-records', 'a', 'x', 'x', 'read', 'failed', 'rate_limited', 'upstream', 429, '2026-12-01T00:00:00Z')`)
-    const failed = await (await get()).text()
-    expect(failed).toContain('最近同步失败，显示旧缓存')
-    expect(failed).toContain('请求限流')
+    const html = await (await get()).text()
+    expect(html).toContain('本次查询成功')
+    expect(html).not.toContain('最近同步失败，显示旧缓存')
+    expect(html).not.toContain('请求限流')
     await exec(env.DB, 'DELETE FROM dns_records')
     await exec(env.DB, "UPDATE operation_state SET result='ok', kind=NULL, stage=NULL, http_status=200")
-    expect(await (await get()).text()).toContain('完整同步后缓存为空')
+    vi.stubGlobal('fetch', vi.fn(async input => new URL(String(input)).pathname.endsWith('/dns_records') ? cf([]) : cf({ id: 'x', name: 'x.example.test', account: { id: 'cf-a' } })))
+    expect(await (await get()).text()).toContain('当前凭据可见范围')
+    expect(await query(env.DB, 'SELECT result FROM operation_state')).toEqual([{ result: 'ok' }])
   })
   it('TXT空文本不被无JS表单required误拒绝，保留有效空内容', async () => {
     const html = await (await get('/dns-records/new?account=a&zone=x&type=TXT')).text()
@@ -151,7 +166,8 @@ describe('DNS真实SSR与只读上下文', () => {
     vi.stubGlobal('fetch', upstream())
     const response = await post('/dns-records?account=a&zone=x', { type: 'TXT', name: '@', content: '', ttl: '300' })
     expect(response.status).toBe(302)
-    expect(await query(env.DB, 'SELECT content FROM dns_records')).toEqual([{ content: '' }])
+    expect(await query(env.DB, 'SELECT content FROM dns_records')).toEqual([])
+    expect(JSON.parse(String(vi.mocked(fetch).mock.calls.at(-1)?.[1]?.body)).content).toBe('')
   })
   it('无JS创建表单可选择五类，MX展示priority、TXT不展示代理', async () => {
     for (const type of ['A', 'AAAA', 'CNAME', 'MX', 'TXT']) {
@@ -165,15 +181,15 @@ describe('DNS真实SSR与只读上下文', () => {
 })
 
 describe('真实Mutation管线五类CRUD', () => {
-  it.each(inputs)('创建$type：先核对Zone、POST、同批缓存/状态/版本/审计', async input => {
+  it.each(inputs)('创建$type：先核对Zone、POST，只提交状态与审计', async input => {
     vi.stubGlobal('fetch', upstream())
     const response = await post('/dns-records?account=a&zone=x', { ...input, name: 'www', ttl: '300' })
     expect(response.status).toBe(302)
     expect(response.headers.get('location')).toBe('/dns-records?account=a&zone=x')
     expect(vi.mocked(fetch)).toHaveBeenCalledTimes(2)
-    expect((await query(env.DB, 'SELECT account_id, zone_id, record_id, type, content FROM dns_records'))[0]).toEqual({ account_id: 'a', zone_id: 'x', record_id: 'created', type: input.type, content: input.content })
+    expect(await query(env.DB, 'SELECT account_id, zone_id, record_id, type, content FROM dns_records')).toEqual([])
     expect(await query(env.DB, "SELECT action, result FROM audit")).toEqual([{ action: 'dns_record.create', result: 'ok' }])
-    expect(await query(env.DB, "SELECT scope_id, version FROM cache_versions")).toEqual([{ scope_id: 'x', version: 1 }])
+    expect(await query(env.DB, "SELECT scope_id, version FROM cache_versions")).toEqual([])
     expect(await query(env.DB, "SELECT module, operation, result FROM operation_state")).toEqual([{ module: 'dns-records', operation: 'write', result: 'ok' }])
     expect(JSON.stringify(await query(env.DB, 'SELECT * FROM audit'))).not.toContain('fixture-private-dns-content')
   })
@@ -192,17 +208,18 @@ describe('真实Mutation管线五类CRUD', () => {
     expect(payload.settings).toEqual({ ipv4_only: false, ipv6_only: true })
     expect(payload).not.toHaveProperty('meta')
     expect(payload).not.toHaveProperty('modified_on')
-    expect((await query(env.DB, "SELECT name FROM dns_records WHERE account_id='a' AND zone_id='x'"))[0]).toEqual({ name: 'changed.x.example.test' })
+    expect((await query(env.DB, "SELECT name FROM dns_records WHERE account_id='a' AND zone_id='x'"))[0]).toEqual({ name: 'www.x.example.test' })
+    expect(payload.name).toBe('changed.x.example.test')
   })
-  it.each(inputs)('删除$type：核对实时ID和类型，只删当前三元目标', async input => {
+  it.each(inputs)('删除$type：核对实时ID和类型，保留历史缓存', async input => {
     const fields = { ...input, priority: input.type === 'MX' ? 10 : undefined, proxiable: ['A', 'AAAA', 'CNAME'].includes(input.type) }
     const current = await seedRecord('a', 'x', fields)
     await seedRecord('b', 'x', fields); await seedRecord('a', 'y', fields)
     vi.stubGlobal('fetch', upstream(current))
-    const response = await post('/dns-records/same/delete?account=a&zone=x')
+    const response = await post('/dns-records/same/delete?account=a&zone=x', { expected_type: input.type })
     expect(response.status).toBe(302)
     expect(vi.mocked(fetch)).toHaveBeenCalledTimes(3)
-    expect(await query(env.DB, 'SELECT account_id, zone_id FROM dns_records ORDER BY account_id, zone_id')).toEqual([{ account_id: 'a', zone_id: 'y' }, { account_id: 'b', zone_id: 'x' }])
+    expect(await query(env.DB, 'SELECT account_id, zone_id FROM dns_records ORDER BY account_id, zone_id')).toEqual([{ account_id: 'a', zone_id: 'x' }, { account_id: 'a', zone_id: 'y' }, { account_id: 'b', zone_id: 'x' }])
     expect(await query(env.DB, "SELECT action, result FROM audit")).toEqual([{ action: 'dns_record.delete', result: 'ok' }])
   })
 })
@@ -231,7 +248,7 @@ describe('DNS fail-closed与失败边界', () => {
   })
   it.each([
     ['/dns-records?account=a&zone=x', { account: 'b' }], ['/dns-records/same/update?account=a&zone=x', { zone: 'y' }],
-    ['/dns-records/same/delete?account=b&zone=y', { account: 'b', zone: 'y' }],
+    ['/dns-records/same/delete?account=missing&zone=y', { account: 'missing', zone: 'y' }],
   ] as const)('三元伪造%s在CF前拒绝', async (path, values) => {
     await seedRecord()
     await post(path, { type: 'A', name: 'www', content: '192.0.2.1', ttl: '300', ...values })
@@ -273,12 +290,15 @@ describe('DNS fail-closed与失败边界', () => {
     expect(vi.mocked(fetch)).toHaveBeenCalledTimes(2)
     expect(await query(env.DB, "SELECT result FROM audit WHERE result='ok'")).toHaveLength(0)
   })
-  it.each([{ type: 'SRV', content: null, data: { port: 443 } }, { meta: { auto_added: true } }])('缓存未知/平台记录直接POST也不能写 %j', async fields => {
-    await seedRecord('a', 'x', fields)
+  it.each([{ type: 'SRV', content: null, data: { port: 443 } }, { meta: { auto_added: true } }])('官方未知/平台记录直接POST也不能写 %j', async fields => {
+    const current = await seedRecord('a', 'x', fields)
     for (const action of ['update', 'delete']) {
+      vi.stubGlobal('fetch', upstream(current))
       await post(`/dns-records/same/${action}?account=a&zone=x`, { type: 'A', name: 'www', content: '192.0.2.1', ttl: '300' })
-      expect(vi.mocked(fetch)).not.toHaveBeenCalled()
+      expect(vi.mocked(fetch)).toHaveBeenCalledTimes(2)
+      expect(vi.mocked(fetch).mock.calls.every(([, init]) => init?.method === 'GET')).toBe(true)
     }
+    expect(await query(env.DB, "SELECT result FROM audit WHERE result='ok'")).toEqual([])
   })
   it.each([{ type: 'TXT', content: 'fixture' }, { meta: { managed_by_apps: true } }])('实时类型/平台状态变化，拒绝编辑和删除 %j', async fields => {
     await seedRecord()
@@ -303,24 +323,25 @@ describe('DNS fail-closed与失败边界', () => {
     expect(html).not.toMatch(/name="proxied"[^>]*checked/)
     expect(html).toContain('请求 ID')
   })
-  it('不支持类型和非法IPv4创建在CF前拒绝，失败保留上下文及文本但不进审计', async () => {
+  it('不支持类型和非法IPv4创建在CF前拒绝，失败给出手动重开且审计不含输入', async () => {
     for (const values of [{ type: 'SRV', content: 'fixture-private-dns-content' }, { type: 'A', content: '999.0.0.1' }]) {
       const response = await post('/dns-records?account=a&zone=x', { name: 'www', ttl: '300', ...values })
       const html = await response.text()
       expect(vi.mocked(fetch)).not.toHaveBeenCalled()
       expect(html).toContain('请求 ID')
-      expect(html).toContain('name="zone" value="x"')
+      expect(html).toContain('/dns-records/new?account=a&amp;zone=x')
     }
     expect(JSON.stringify(await query(env.DB, 'SELECT * FROM audit'))).not.toContain('fixture-private-dns-content')
   })
   it('CF成功/D1失败不反向撤销，缓存/版本/成功审计回滚且页面明确失败', async () => {
     vi.stubGlobal('fetch', upstream())
-    await exec(env.DB, "CREATE TRIGGER fixture_dns_reject BEFORE INSERT ON dns_records BEGIN SELECT RAISE(ABORT, 'fixture-private-dns-content'); END")
+    await exec(env.DB, "CREATE TRIGGER fixture_dns_reject BEFORE INSERT ON audit WHEN NEW.result='ok' BEGIN SELECT RAISE(ABORT, 'fixture-private-dns-content'); END")
     try {
       const response = await post('/dns-records?account=a&zone=x', { type: 'A', name: 'www', content: '192.0.2.1', ttl: '300' })
       expect(vi.mocked(fetch)).toHaveBeenCalledTimes(2)
       expect(response.status).toBe(200)
-      expect(await response.text()).toContain('变更失败')
+      expect(await response.text()).toContain('CF已应用但本地审计未完成，请核实后再操作')
+      expect(await query(env.DB, 'SELECT * FROM operation_state')).toEqual([])
       expect(await query(env.DB, 'SELECT record_id FROM dns_records')).toHaveLength(0)
       expect(await query(env.DB, 'SELECT version FROM cache_versions')).toHaveLength(0)
       expect(await query(env.DB, "SELECT result FROM audit WHERE result='ok'")).toHaveLength(0)
@@ -346,39 +367,44 @@ describe('DNS fail-closed与失败边界', () => {
     }
     await expect(renderModels()).resolves.toBeUndefined()
   })
-  it('DNS等待重试保留真实scope和截止，不误称已排队', async () => {
+  it('DNS停用不续跑，历史页面保留真实scope和截止', async () => {
     await exec(env.DB, `INSERT INTO sync_runs (id, task, scope_key, status, cursor, next_attempt_at)
       VALUES ('dns-waiting', 'syncDnsRecords', '["a","x"]', 'partial', ?, '2099-01-01T00:00:00Z')`, JSON.stringify(createSyncCursor(['a'])))
     const response = await worker.fetch(new Request('https://dns-workspace.example.test/dns-records/sync?account=a&zone=x', { method: 'POST', headers: { cookie, origin: 'https://dns-workspace.example.test' }, body: new URLSearchParams({ account: 'a', zone: 'x' }) }), env, createExecutionContext())
-    const html = await response.text()
+    expect(response.status).toBe(410)
+    expect(await response.text()).toContain('同步已停用')
+    const html = await (await get('/sync-runs?account=a')).text()
     expect(html).toContain('2099-01-01T00:00:00Z')
     expect(html).not.toContain('已排队')
     expect(vi.mocked(fetch)).not.toHaveBeenCalled()
     expect(await query(env.DB, 'SELECT id FROM sync_runs')).toEqual([{ id: 'dns-waiting' }])
   })
-  it.each([28, 30])('低D1额度%s区分完整工作台与明确预算不足，不越界补查询', async limit => {
+  it.each([
+    SYNC_LIMITS.startD1 + SYNC_LIMITS.pageD1 + SYNC_LIMITS.finishD1 + SYNC_LIMITS.manualResponseD1 - 1,
+    SYNC_LIMITS.startD1 + SYNC_LIMITS.pageD1 + SYNC_LIMITS.finishD1 + SYNC_LIMITS.manualResponseD1,
+  ])('低D1额度%s历史调度保留响应预算，不越界补查询', async limit => {
     const configEnv = env as unknown as Record<string, unknown>, previous = configEnv.D1_QUERY_BUDGET
     configEnv.D1_QUERY_BUDGET = String(limit)
     vi.stubGlobal('fetch', vi.fn(async url => new URL(String(url)).pathname.endsWith('/dns_records') ? cf([]) : cf({ id: 'x', name: 'x.example.test', account: { id: 'cf-a' } })))
     const ctx = createExecutionContext()
     try {
-      const response = await worker.fetch(new Request('https://dns-workspace.example.test/dns-records/sync?account=a&zone=x', { method: 'POST', headers: { cookie, origin: 'https://dns-workspace.example.test' }, body: new URLSearchParams({ account: 'a', zone: 'x' }) }), env, ctx)
-      expect(response.status).toBe(200)
-      const html = await response.text()
-      if (limit === 30) expect(html).toContain('aria-label="主导航"')
-      else { expect(html).toContain('同步预算不足'); expect(vi.mocked(fetch)).not.toHaveBeenCalled() }
+      const deps = legacySyncDeps(env.DB, await getEncKey(env.DB, passphrase), 'dns-records', 2, limit)
+      const state = await deps.scheduleSync(ctx, { accountId: 'a', zoneId: 'x' })
+      const minimum = SYNC_LIMITS.startD1 + SYNC_LIMITS.pageD1 + SYNC_LIMITS.finishD1 + SYNC_LIMITS.manualResponseD1
+      expect(state).toBe(limit < minimum ? 'budget_insufficient' : 'queued')
+      if (limit < minimum) expect(vi.mocked(fetch)).not.toHaveBeenCalled()
       await waitOnExecutionContext(ctx)
       expect(await query(env.DB, 'SELECT name FROM sync_locks')).toHaveLength(0)
       expect(await query(env.DB, "SELECT result FROM operation_state WHERE stage='local'")).toHaveLength(0)
     } finally { if (previous === undefined) delete configEnv.D1_QUERY_BUDGET; else configEnv.D1_QUERY_BUDGET = previous }
   })
-  it('实际DNS同步入口waitUntil终态后才展示完整空缓存证据', async () => {
+  it('历史DNS同步算法仍可达终态，但资源SSR只展示本次实时证据', async () => {
     const ctx = createExecutionContext()
     vi.stubGlobal('fetch', vi.fn(async url => new URL(String(url)).pathname.endsWith('/dns_records') ? cf([]) : cf({ id: 'x', name: 'x.example.test', account: { id: 'cf-a' } })))
-    const response = await worker.fetch(new Request('https://dns-workspace.example.test/dns-records/sync?account=a&zone=x', { method: 'POST', headers: { cookie, origin: 'https://dns-workspace.example.test' }, body: new URLSearchParams({ account: 'a', zone: 'x' }) }), env, ctx)
-    expect(response.status).toBe(200)
+    const deps = legacySyncDeps(env.DB, await getEncKey(env.DB, passphrase), 'dns-records')
+    expect(await deps.scheduleSync(ctx, { accountId: 'a', zoneId: 'x' })).toBe('queued')
     await waitOnExecutionContext(ctx)
     expect(await query(env.DB, 'SELECT scope_key, status FROM sync_runs')).toEqual([{ scope_key: '["a","x"]', status: 'ok' }])
-    expect(await (await get()).text()).toContain('完整同步后缓存为空')
+    expect(await (await get()).text()).toContain('当前凭据可见范围')
   })
 })

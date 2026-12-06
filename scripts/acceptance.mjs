@@ -29,7 +29,7 @@ export function assertLocalAcceptanceOrigin(origin) {
 export function assertAcceptanceAction(mode, method, path) {
   if (!['fixture', 'readonly'].includes(mode)) throw new Error('验收参数无效')
   if (mode === 'readonly' && method !== 'GET' && !(method === 'POST'
-    && ['/setup', '/login', '/logout', '/accounts', '/zones/sync', '/worker-domains/sync', '/dns-records/sync'].includes(path))) throw new Error('只读验收禁止业务写入')
+    && ['/setup', '/login', '/logout', '/accounts'].includes(path))) throw new Error('只读验收禁止业务写入')
 }
 export function createAcceptanceOutbound(mode, { trace = () => {}, fixture = createFixtureUpstream() } = {}) {
   if (!['fixture', 'readonly'].includes(mode)) throw new Error('验收参数无效')

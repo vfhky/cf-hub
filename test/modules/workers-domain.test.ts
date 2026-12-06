@@ -10,16 +10,16 @@
  * 性假 secret** 注入 `env` 以通过 fail-closed 启动校验（与 zone.test.ts 同法）。
  *
  * 核心不变量：
- * - `GET /worker-domains` 只读 D1 跨账号返回全部自定义域，一次 CF 都不打（页面永不实时打 CF）。
+ * - `GET /worker-domains` 无账号时只显示选择入口；明确账号后读取官方完整列表。
  * - 写操作（增/删）走 `MutationService`：缺二次确认 token → 拒绝、CF 调用 0 次、D1 无变更；
- *   成功 → worker_domains 变更与审计在同一事务。
- * - **C2 同账号绑定**：增自定义域时若 zone 不属于 worker 所在账号 → 拒绝、CF 调用 0 次、无写入。
+ *   成功 → 只提交写入证据与审计，历史资源和权限探测不改写。
+ * - **C2 同账号绑定**：必要官方GET证明Zone归属，归属不符不发PUT。
  * - 受保护路由必须挂上鉴权：无会话访问 `/worker-domains` → 302 `/login`（不是 404/200）。
- * - 同步：`work()` 返回**完整**工作项列表（runner 按游标切片）；403/9109 按 `missing_scope`
- *   记账到 `accounts` 并缓存，首次成功调用清除标记。
+ * - 历史同步算法独立测试：403/9109记读失败，读成功不能覆盖写权限失败证据。
  * - 模板默认转义：域名里的 `<script>` 在 HTML 里被转义。
  * - 任何响应体都不含 Token 明文/密文/nonce/secret（A1）。
  */
+import { LEGACY_SYNC_MODULES, legacySyncDeps } from '../helpers/legacy-sync'
 import { describe, it, expect, beforeEach, afterEach, vi, inject } from 'vitest'
 import { SELF, env, applyD1Migrations } from 'cloudflare:test'
 import { exec, query } from '../../src/db/client'
@@ -162,6 +162,8 @@ const FORBIDDEN_IN_BODY: string[] = [PLAINTEXT, PASSWORD, TOKEN_PASSPHRASE]
 beforeEach(async () => {
   vi.restoreAllMocks()
   fetchMock.mockClear()
+  nextCfResponse = () => jsonResponse({ success: true, result: [] })
+  nextLiveDomains = undefined
   vi.stubGlobal('fetch', fetchMock)
 
   await applyD1Migrations(env.DB, migrations)
@@ -316,7 +318,7 @@ describe('workers-domain manifest：声明与注册（spec §8、C5）', () => {
       'POST /:id/delete',
       'POST /sync',
     ])
-    expect(typeof MODULE_REGISTRY.find(m => m.manifest.id === 'workers-domain')?.createSync).toBe('function')
+    expect(MODULE_REGISTRY.find(m => m.manifest.id === 'workers-domain')?.createSync).toBeUndefined()
     expect(workersDomainManifest.auditEvents).toContain('worker_domain.create')
   })
 
@@ -326,14 +328,14 @@ describe('workers-domain manifest：声明与注册（spec §8、C5）', () => {
   })
 })
 
-describe('GET /worker-domains：跨账号只读 D1（spec §10）', () => {
-  it('跨账号返回全部自定义域，一次 CF 都不打', async () => {
+describe('GET /worker-domains：显式账号实时读取', () => {
+  it('无账号只显示选择入口，不返回旧跨账号资源，不调用CF', async () => {
     const res = await get('/worker-domains', { auth: true })
     expect(res.status).toBe(200)
     const body = await res.text()
-    expect(body).toContain('wd-a.example.com')
-    expect(body).toContain('wd-b.example.com')
-    // 页面永不实时打 CF API。
+    expect(body).toContain('请先选择账号')
+    expect(body).not.toContain('wd-a.example.com')
+    expect(body).not.toContain('wd-b.example.com')
     expect(fetchMock).toHaveBeenCalledTimes(0)
   })
 
@@ -348,7 +350,8 @@ describe('GET /worker-domains：跨账号只读 D1（spec §10）', () => {
       'a.example.com',
       'active',
     )
-    const body = await (await get('/worker-domains', { auth: true })).text()
+    nextLiveDomains = [{ id: 'untrusted', hostname: '<script>alert(1)</script>', service: 'worker-x', enabled: true }]
+    const body = await (await get(`/worker-domains?account=${ACCT_A}`, { auth: true })).text()
     expect(body).not.toContain('<script>alert(1)</script>')
     expect(body).toContain('&lt;script&gt;')
   })
@@ -364,7 +367,7 @@ describe('POST /worker-domains：增自定义域走 MutationService（spec §9�
   it('缺二次确认 token → 拒绝，CF 调用 0 次、D1 无变更', async () => {
     const res = await post(
       '/worker-domains',
-      new URLSearchParams({ domain: 'new.example.com', worker_name: 'w', zone: 'a.example.com', account: ACCT_A }),
+      new URLSearchParams({ domain: 'new.example.com', worker_name: 'w', zone: 'zone_a', account: ACCT_A }),
     )
     expect(res.status).toBe(200)
     expect(await res.text()).toContain('需要二次确认')
@@ -373,7 +376,7 @@ describe('POST /worker-domains：增自定义域走 MutationService（spec §9�
     expect(await auditRows()).toHaveLength(0)
   })
 
-  it('成功 → 写入 worker_domains 并返回页面，变更与审计同事务', async () => {
+  it('成功 → 保留 worker_domains，写入证据与审计同事务', async () => {
     nextCfResponse = () => jsonResponse({ success: true, result: { id: 'd1', hostname: 'new.example.com', service: 'worker-new', zone_id: 'zone_a', zone_name: 'a.example.com', enabled: true } })
     createForm = await confirmToken()
 
@@ -382,22 +385,20 @@ describe('POST /worker-domains：增自定义域走 MutationService（spec §9�
       new URLSearchParams({
         domain: 'new.example.com',
         worker_name: 'worker-new',
-        zone: 'a.example.com',
+        zone: 'zone_a',
         account: ACCT_A,
         confirm_token: createForm.token,
       }),
     )
     expect(res.status).toBe(302)
     expect(res.headers.get('location')).toBe(`/worker-domains?account=${ACCT_A}`)
+    nextLiveDomains = [{ id: 'd1', hostname: 'new.example.com', service: 'worker-new', enabled: true }]
     const body = await (await get(res.headers.get('location')!, { auth: true })).text()
     expect(body).toContain('new.example.com')
 
     const rows = await domainRows()
-    expect(rows).toHaveLength(3)
-    const created = rows.find((r) => r.domain === 'new.example.com')
-    expect(created?.worker_name).toBe('worker-new')
-    expect(created?.zone).toBe('a.example.com')
-    expect(created?.account_id).toBe(ACCT_A)
+    expect(rows).toHaveLength(2)
+    expect(rows.find((r) => r.domain === 'new.example.com')).toBeUndefined()
 
     const audit = await auditRows()
     expect(audit.map((a) => a.action)).toContain('worker_domain.create')
@@ -413,7 +414,7 @@ describe('POST /worker-domains：增自定义域走 MutationService（spec §9�
       new URLSearchParams({
         domain: 'jti.example.com',
         worker_name: 'worker-jti',
-        zone: 'a.example.com',
+        zone: 'zone_a',
         account: ACCT_A,
         confirm_token: createForm.token,
       }),
@@ -426,7 +427,7 @@ describe('POST /worker-domains：增自定义域走 MutationService（spec §9�
     expect(created!.jti).not.toBeNull()
   })
 
-  it('C2 同账号绑定：跨账号 zone 被拒，CF 调用 0 次、无写入', async () => {
+  it('C2 同账号绑定：跨账号官方Zone被拒，只GET、不PUT', async () => {
     createForm = await confirmToken()
     // zone_b 属于账号 B，worker 在账号 A → 跨账号绑定，平台不允许，必须拒绝。
     const res = await postWithFormCookie(
@@ -434,19 +435,19 @@ describe('POST /worker-domains：增自定义域走 MutationService（spec §9�
       new URLSearchParams({
         domain: 'cross.example.com',
         worker_name: 'worker-cross',
-        zone: 'b.example.com',
+        zone: 'zone_b',
         account: ACCT_A,
         confirm_token: createForm.token,
       }),
     )
     const body = await res.text()
     expect(res.status).toBe(200)
-    expect(body).toContain('同账号')
-    expect(fetchMock).toHaveBeenCalledTimes(0)
+    expect(body).toContain('归属校验失败')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(await domainRows()).toHaveLength(2)
   })
 
-  it('CF 报缺权限（403/9109）→ 记账到 accounts 并提示，不写 worker_domains', async () => {
+  it('CF 报403/9109仅记本次写入失败，不修改账号探测或旧资源', async () => {
     nextCfResponse = () => jsonResponse({ success: false, errors: [{ code: 9109 }] }, 403)
     createForm = await confirmToken()
 
@@ -455,7 +456,7 @@ describe('POST /worker-domains：增自定义域走 MutationService（spec §9�
       new URLSearchParams({
         domain: 'new.example.com',
         worker_name: 'worker-new',
-        zone: 'a.example.com',
+        zone: 'zone_a',
         account: ACCT_A,
         confirm_token: createForm.token,
       }),
@@ -464,11 +465,12 @@ describe('POST /worker-domains：增自定义域走 MutationService（spec §9�
     expect(body).toContain('Workers Scripts:Write')
     expect(await domainRows()).toHaveLength(2)
     const acct = await accountRow(ACCT_A)
-    expect(acct?.scopes).toContain('missing:Workers Scripts:Write')
+    expect(acct?.scopes).toBeNull()
+    expect((await query(env.DB, "SELECT result, kind FROM operation_state WHERE operation='write'"))[0]).toEqual({ result: 'failed', kind: 'missing_scope' })
     expect(acct?.scopes_probed_at).toBeNull()
   })
 
-  it('增自定义域成功 → 清除该账号的 missing 标记（spec §8 首次成功即清除）', async () => {
+  it('增自定义域成功只记写证据，不清除旧探测标记或增加缓存版本', async () => {
     await exec(
       env.DB,
       'UPDATE accounts SET scopes = ?, scopes_probed_at = ? WHERE id = ?',
@@ -483,14 +485,15 @@ describe('POST /worker-domains：增自定义域走 MutationService（spec §9�
       new URLSearchParams({
         domain: 'new.example.com',
         worker_name: 'worker-new',
-        zone: 'a.example.com',
+        zone: 'zone_a',
         account: ACCT_A,
         confirm_token: createForm.token,
       }),
     )
     const acct = await accountRow(ACCT_A)
-    expect(acct?.scopes).toBeNull()
-    expect(await getCacheVersion(env.DB, { target: 'workers-domain', accountId: ACCT_A })).toBe(1)
+    expect(acct?.scopes).toBe('missing:Workers Scripts:Write')
+    expect(await getCacheVersion(env.DB, { target: 'workers-domain', accountId: ACCT_A })).toBe(0)
+    expect((await query(env.DB, "SELECT result FROM operation_state WHERE operation='write'"))[0]).toEqual({ result: 'ok' })
     expect(acct?.scopes_probed_at).not.toBeNull()
   })
 
@@ -502,7 +505,7 @@ describe('POST /worker-domains：增自定义域走 MutationService（spec §9�
       new URLSearchParams({
         domain: 'new.example.com',
         worker_name: 'worker-new',
-        zone: 'a.example.com',
+        zone: 'zone_a',
         account: ACCT_A,
         confirm_token: createForm.token,
       }),
@@ -520,7 +523,7 @@ describe('POST /worker-domains：增自定义域走 MutationService（spec §9�
       new URLSearchParams({
         domain: 'new.example.com',
         worker_name: 'worker-new',
-        zone: 'a.example.com',
+        zone: 'zone_a',
         account: ACCT_A,
         confirm_token: 'forged',
       }),
@@ -538,19 +541,18 @@ describe('POST /worker-domains：增自定义域走 MutationService（spec §9�
       new URLSearchParams({
         domain: 'new.example.com',
         worker_name: 'worker-new',
-        zone: 'a.example.com',
+        zone: 'zone_a',
         account: ACCT_A,
         confirm_token: createForm.token,
       }),
     )
 
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-    const url = new URL(String(fetchMock.mock.calls[0]![0]))
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const url = new URL(String(fetchMock.mock.calls[1]![0]))
     expect(url.origin).toBe(new URL(CF_API_BASE).origin)
-    // 表单里传的是行 id（ACCT_A），CF 路径要的是 cf_account_id（CF_ACCT_A）。
     expect(url.pathname).toBe(`${new URL(CF_API_BASE).pathname}/accounts/${CF_ACCT_A}/workers/domains`)
-    expect(String(fetchMock.mock.calls[0]![0])).not.toContain(ROW_A)
-    const init = (fetchMock.mock.calls[0] as unknown as [unknown, RequestInit])[1]
+    expect(String(fetchMock.mock.calls[1]![0])).not.toContain(ROW_A)
+    const init = fetchMock.mock.calls[1]![1]!
     expect(JSON.parse(String(init.body))).toEqual({
       hostname: 'new.example.com', service: 'worker-new', zone_id: 'zone_a',
     })
@@ -565,16 +567,16 @@ describe('POST /worker-domains/:id/delete：删自定义域（spec §9）', () =
     expect(await domainRows()).toHaveLength(2)
   })
 
-  it('删除成功（提交行表单里渲染的 token）→ CF DELETE 后本地行消失，并记审计', async () => {
+  it('删除成功（提交行表单里渲染的token）→ CF DELETE，历史行保留并记审计', async () => {
     await exec(env.DB, 'UPDATE worker_domains SET domain_id = ? WHERE account_id = ? AND domain = ?', 'cf-domain-a', ACCT_A, 'wd-a.example.com')
     nextCfResponse = () => jsonResponse({ success: true, result: { id: 'cf-domain-a' } })
     createForm = await rowConfirm('wd-a.example.com')
     const res = await postWithFormCookie(
       '/worker-domains/wd-a.example.com/delete',
-      new URLSearchParams({ account: ACCT_A, confirm_token: createForm.token }),
+      new URLSearchParams({ account: ACCT_A, domain_id: 'cf-domain-a', confirm_token: createForm.token }),
     )
-    expect(res.status).toBe(200)
-    expect((await domainRows()).map((r) => r.domain)).not.toContain('wd-a.example.com')
+    expect(res.status).toBe(302)
+    expect((await domainRows()).map((r) => r.domain)).toContain('wd-a.example.com')
     expect((await auditRows()).map((a) => a.action)).toContain('worker_domain.delete')
   })
 
@@ -584,13 +586,13 @@ describe('POST /worker-domains/:id/delete：删自定义域（spec §9）', () =
     createForm = await rowConfirm('wd-a.example.com')
     await postWithFormCookie(
       '/worker-domains/wd-a.example.com/delete',
-      new URLSearchParams({ account: ACCT_A, confirm_token: createForm.token }),
+      new URLSearchParams({ account: ACCT_A, domain_id: 'cf-domain-a', confirm_token: createForm.token }),
     )
-    const url = new URL(String(fetchMock.mock.calls[0]![0]))
+    const url = new URL(String(fetchMock.mock.calls[1]![0]))
     expect(url.pathname).toBe(
       `${new URL(CF_API_BASE).pathname}/accounts/${CF_ACCT_A}/workers/domains/cf-domain-a`,
     )
-    expect(String(fetchMock.mock.calls[0]![0])).not.toContain(ROW_A)
+    expect(String(fetchMock.mock.calls[1]![0])).not.toContain(ROW_A)
   })
 
   it('未登录写操作 → 302 /login，CF 调用 0 次', async () => {
@@ -602,27 +604,28 @@ describe('POST /worker-domains/:id/delete：删自定义域（spec §9）', () =
 })
 
 describe('Domain 资源身份边界', () => {
-  it('重复 hostname 只删除表单提交的账号，CF 路径使用该行 Domain ID', async () => {
+  it('重复 hostname 只定位明确账号的官方Domain ID，不改历史行', async () => {
     await exec(env.DB, 'UPDATE worker_domains SET domain_id = ? WHERE account_id = ? AND domain = ?', 'cf-domain-a', ACCT_A, 'wd-a.example.com')
     await exec(env.DB, 'INSERT INTO worker_domains (account_id, domain, domain_id, worker_name, status) VALUES (?, ?, ?, ?, ?)', ACCT_B, 'wd-a.example.com', 'cf-domain-b', 'worker-b', 'enabled')
     nextCfResponse = () => jsonResponse({ success: true, result: { id: 'cf-domain-b' } })
-    createForm = await rowConfirm('wd-a.example.com')
-    await postWithFormCookie('/worker-domains/wd-a.example.com/delete', new URLSearchParams({ account: ACCT_B, confirm_token: createForm.token }))
+    nextLiveDomains = [{ id: 'cf-domain-b', hostname: 'wd-a.example.com', service: 'worker-b', enabled: true }]
+    createForm = await rowConfirm('wd-a.example.com', ACCT_B)
+    await postWithFormCookie('/worker-domains/wd-a.example.com/delete', new URLSearchParams({ account: ACCT_B, domain_id: 'cf-domain-b', confirm_token: createForm.token }))
     const rows = (await domainRows()).filter(row => row.domain === 'wd-a.example.com')
-    expect(rows).toHaveLength(1)
-    expect(rows[0]?.account_id).toBe(ACCT_A)
-    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(`${CF_API_BASE}/accounts/${CF_ACCT_B}/workers/domains/cf-domain-b`)
+    expect(rows).toHaveLength(2)
+    expect(String(fetchMock.mock.calls[1]?.[0])).toBe(`${CF_API_BASE}/accounts/${CF_ACCT_B}/workers/domains/cf-domain-b`)
+    expect((await auditRows()).find(row => row.result === 'ok')?.account).toBe(ACCT_B)
   })
-  it('缺 domain_id 的旧行拒删并提示先同步，不能用 hostname 顶替', async () => {
+  it('表单缺 domain_id 拒删，不能用旧行或hostname顶替', async () => {
     nextCfResponse = () => jsonResponse({ success: true, result: { id: 'cf-domain-a' } })
     createForm = await rowConfirm('wd-a.example.com')
     const res = await postWithFormCookie('/worker-domains/wd-a.example.com/delete', new URLSearchParams({ account: ACCT_A, confirm_token: createForm.token }))
-    expect(await res.text()).toContain('先同步')
+    expect(await res.text()).toContain('目标无效')
     expect(fetchMock).not.toHaveBeenCalled()
     expect(await domainRows()).toHaveLength(2)
   })
-  it('行表单实际携带账号', async () => {
-    const res = await get('/worker-domains', { auth: true })
+  it('行表单实际携带账号及官方Domain ID', async () => {
+    const res = await get(`/worker-domains?account=${ACCT_A}`, { auth: true })
     const html = await res.text()
     const row = /<tr>[\s\S]*?wd-a\.example\.com[\s\S]*?<\/tr>/.exec(html)?.[0] ?? ''
     expect(row).toContain(`name="account" value="${ACCT_A}"`)
@@ -631,7 +634,7 @@ describe('Domain 资源身份边界', () => {
     nextCfResponse = () => jsonResponse({ success: true, result: { hostname: 'new.example.com', service: 'worker-new' } })
     createForm = await confirmToken()
     await postWithFormCookie('/worker-domains', new URLSearchParams({
-      domain: 'new.example.com', worker_name: 'worker-new', zone: 'a.example.com', account: ACCT_A, confirm_token: createForm.token,
+      domain: 'new.example.com', worker_name: 'worker-new', zone: 'zone_a', account: ACCT_A, confirm_token: createForm.token,
     }))
     expect(await domainRows()).toHaveLength(2)
     expect((await auditRows()).filter(row => row.result === 'ok')).toHaveLength(0)
@@ -736,7 +739,7 @@ describe('syncWorkerDomains：同步任务（spec §8、§10）', () => {
       new Date().toISOString(),
     )
     const { runScheduled } = await import('../../src/index')
-    await runScheduled({ ...env, D1_QUERY_BUDGET: '100' }, fakeCtx())
+    await runScheduled({ ...env, D1_QUERY_BUDGET: '100' }, fakeCtx(), LEGACY_SYNC_MODULES)
     const rows = await query<{ id: string; status: string }>(
       env.DB,
       'SELECT id, status FROM sync_runs WHERE id = ?',
@@ -747,7 +750,7 @@ describe('syncWorkerDomains：同步任务（spec §8、§10）', () => {
   })
 })
 
-describe('POST /worker-domains/sync：手动同步（spec §10.1）', () => {
+describe('Workers停用入口鉴权与显式历史调度服务', () => {
   it('未登录 → 302 /login', async () => {
     const res = await post('/worker-domains/sync', new URLSearchParams(), false)
     expect(res.status).toBe(302)
@@ -756,9 +759,8 @@ describe('POST /worker-domains/sync：手动同步（spec §10.1）', () => {
 
   it('已登录 → 已排队，后台任务跑完落 ok 审计行并释放锁', async () => {
     nextCfResponse = () => jsonResponse({ success: true, result: [] })
-    const res = await post('/worker-domains/sync', new URLSearchParams())
-    expect(res.status).toBe(200)
-    expect(await res.text()).toContain('已排队')
+    const state = await legacySyncDeps(env.DB, await getEncKey(env.DB, TOKEN_PASSPHRASE), 'workers-domain').scheduleSync(fakeCtx())
+    expect(state).toBe('queued')
     await waitFor(async () => {
       const rows = await query<{ status: string }>(
         env.DB,
@@ -785,9 +787,8 @@ describe('POST /worker-domains/sync：手动同步（spec §10.1）', () => {
       }),
     )
 
-    const res = await post('/worker-domains/sync', new URLSearchParams())
-    expect(res.status).toBe(200)
-    expect(await res.text()).toContain('已排队')
+    const state = await legacySyncDeps(env.DB, await getEncKey(env.DB, TOKEN_PASSPHRASE), 'workers-domain').scheduleSync(fakeCtx())
+    expect(state).toBe('queued')
 
     const runId = await waitFor(async () => {
       const rows = await query<{ id: string }>(
@@ -826,11 +827,8 @@ describe('POST /worker-domains/sync：手动同步（spec §10.1）', () => {
       'other-owner',
       Math.floor(Date.now() / 1000) + 900,
     )
-    const res = await post('/worker-domains/sync', new URLSearchParams())
-    expect(res.status).toBe(200)
-    const body = await res.text()
-    expect(body).toContain('同步进行中')
-    expect(body).not.toContain('已排队')
+    const state = await legacySyncDeps(env.DB, await getEncKey(env.DB, TOKEN_PASSPHRASE), 'workers-domain').scheduleSync(fakeCtx())
+    expect(state).toBe('busy')
     const runs = await query<{ id: string }>(env.DB, 'SELECT id FROM sync_runs')
     expect(runs).toEqual([])
     expect(await lockRows()).toEqual([{ id: 'lock:global' }])
@@ -848,7 +846,18 @@ describe('POST /worker-domains/sync：手动同步（spec §10.1）', () => {
 /** 下一次 CF 响应的构造器；缺省返回一个空列表。 */
 let nextCfResponse: () => Response = () => jsonResponse({ success: true, result: [] })
 
-const fetchMock = vi.fn(async (_input: RequestInfo | URL) => nextCfResponse())
+let nextLiveDomains: unknown[] | undefined
+const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+  const url = new URL(String(input))
+  if (init?.method === 'GET') {
+    const accountId = url.searchParams.get('account.id') ?? (url.pathname.includes(CF_ACCT_B) ? CF_ACCT_B : CF_ACCT_A)
+    const zone = { id: url.pathname.endsWith('zone_b') || accountId === CF_ACCT_B ? 'zone_b' : 'zone_a', name: 'example.com', account: { id: url.pathname.endsWith('zone_b') ? CF_ACCT_B : accountId } }
+    if (url.pathname.includes('/zones')) return jsonResponse({ success: true, result: url.pathname.endsWith('/zones') ? [zone] : zone })
+    const isB = accountId === CF_ACCT_B
+    return jsonResponse({ success: true, result: nextLiveDomains ?? [{ id: isB ? 'cf-domain-b' : 'cf-domain-a', hostname: isB ? 'wd-b.example.com' : 'wd-a.example.com', service: isB ? 'worker-b' : 'worker-a', enabled: true }] })
+  }
+  return nextCfResponse()
+})
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
@@ -859,15 +868,16 @@ function jsonResponse(payload: unknown, status = 200): Response {
 
 /** 从页面的建自定义域表单里取二次确认 token 与配套 Cookie（真实用户路径）。 */
 async function confirmToken(): Promise<{ token: string; cookie: string }> {
-  const res = await get('/worker-domains/new', { auth: true })
+  const res = await get(`/worker-domains/new?account=${ACCT_A}`, { auth: true })
   const html = await res.text()
-  const createFormHtml = /<form method="post" action="\/worker-domains"[^>]*>([\s\S]*?)<\/form>/.exec(html)?.[1] ?? ''
+  const createFormHtml = /<form method="post" action="\/worker-domains(?:\?[^\"]*)?"[^>]*>([\s\S]*?)<\/form>/.exec(html)?.[1] ?? ''
   const match = /name="confirm_token" value="([^"]+)"/.exec(createFormHtml)
   const setCookie = res.headers.get('set-cookie') ?? ''
   const cookieMatch = /cfhub-confirm=([^;]+)/.exec(setCookie)
   if (match === null || cookieMatch === null) {
     throw new Error('页面未渲染二次确认 token / 未下发 cfhub-confirm Cookie')
   }
+  fetchMock.mockClear()
   return { token: match[1]!, cookie: `cfhub-confirm=${cookieMatch[1]!}` }
 }
 
@@ -877,8 +887,8 @@ async function confirmToken(): Promise<{ token: string; cookie: string }> {
  * 与 `confirmToken` 分开是刻意的：行表单的 token 必须真能提交成功，故这里读行内
  * 渲染出的那个值，而不是复用建表单的。
  */
-async function rowConfirm(domain: string): Promise<{ token: string; cookie: string }> {
-  const res = await get('/worker-domains', { auth: true })
+async function rowConfirm(domain: string, account = ACCT_A): Promise<{ token: string; cookie: string }> {
+  const res = await get(`/worker-domains?account=${account}`, { auth: true })
   const html = await res.text()
   const rowHtml = html.split('<tr>').find((chunk) => chunk.includes(domain)) ?? ''
   const match = /name="confirm_token" value="([^"]+)"/.exec(rowHtml)
@@ -887,5 +897,6 @@ async function rowConfirm(domain: string): Promise<{ token: string; cookie: stri
   if (match === null || cookieMatch === null) {
     throw new Error(`未找到 ${domain} 行的二次确认 token / Cookie`)
   }
+  fetchMock.mockClear()
   return { token: match[1]!, cookie: `cfhub-confirm=${cookieMatch[1]!}` }
 }

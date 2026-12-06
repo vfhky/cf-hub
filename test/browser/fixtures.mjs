@@ -11,7 +11,7 @@ function page(items, url) {
   return result(values, { page: index, per_page: size, count: values.length, total_count: items.length, total_pages: Math.max(1, Math.ceil(items.length / size)) })
 }
 export function createFixtureUpstream() {
-  const zones = FIXTURE_ACCOUNTS.flatMap((account, index) => Array.from({ length: index === 0 ? 8 : 7 }, (_, i) => ({
+  const zones = FIXTURE_ACCOUNTS.flatMap((account, index) => Array.from({ length: index === 0 ? 55 : 7 }, (_, i) => ({
     id: `zone-${index === 0 ? 'a' : 'b'}-${i}`, name: `${index === 0 ? 'alpha' : 'beta'}${i}.example.test`,
     account: { id: account.cfAccountId }, status: 'active', paused: false, name_servers: ['ns1.fixture.example.test', 'ns2.fixture.example.test'],
   })))
@@ -23,16 +23,22 @@ export function createFixtureUpstream() {
     { id: 'https-readonly', type: 'HTTPS', name: 'https.alpha0.example.test', ttl: 300, proxied: false, proxiable: false, meta: {}, data: { priority: 1, target: '.', value: 'alpn=h2' } }])
   const domains = new Map(FIXTURE_ACCOUNTS.map(account => [account.cfAccountId, []]))
   let sequence = 0
-  const state = { zones, records, domains, nextFailure: null }
+  const state = { zones, records, domains, nextFailure: null, readGate: null }
   const handle = async request => {
     const url = new URL(request.url), path = url.pathname.replace(/^\/client\/v4/, '')
     if (state.nextFailure && path.includes(state.nextFailure.path)) { const status = state.nextFailure.status; state.nextFailure = null; return rejected(status) }
-    if (!FIXTURE_ACCOUNTS.some(account => request.headers.get('authorization') === `Bearer ${account.token}`)) return rejected()
+    const account = FIXTURE_ACCOUNTS.find(account => request.headers.get('authorization') === `Bearer ${account.token}`)
+    if (!account) return rejected()
+    if (request.method === 'GET') await state.readGate?.(url)
     if (path === '/user/tokens/verify') return result({ id: 'fixture-verification', status: 'active' })
-    if (path === '/zones' && request.method === 'GET') return page(zones.filter(zone => zone.account.id === url.searchParams.get('account.id')), url)
+    if (path === '/zones' && request.method === 'GET') return page(zones.filter(zone => zone.account.id === account.cfAccountId
+      && zone.account.id === url.searchParams.get('account.id')
+      && (!url.searchParams.has('name') || zone.name.includes(url.searchParams.get('name').replace(/^contains:/, '')))
+      && (!url.searchParams.has('status') || zone.status === url.searchParams.get('status')))
+      .sort((a, b) => a.name.localeCompare(b.name)), url)
     if (path === '/zones' && request.method === 'POST') {
       const body = await request.json()
-      if (!domains.has(body.account?.id)) return rejected()
+      if (!domains.has(body.account?.id) || body.account.id !== account.cfAccountId) return rejected()
       const zone = { id: `created-zone-${++sequence}`, name: body.name, account: body.account, status: 'pending', paused: false, name_servers: ['ns.fixture.example.test'] }
       zones.push(zone); records.set(zone.id, []); return result(zone)
     }
@@ -40,6 +46,7 @@ export function createFixtureUpstream() {
     if (zoneMatch) {
       const zone = zones.find(value => value.id === zoneMatch[1])
       if (!zone) return rejected(404)
+      if (zone.account.id !== account.cfAccountId) return rejected()
       if (request.method === 'PATCH') Object.assign(zone, await request.json())
       if (request.method === 'DELETE') { zones.splice(zones.indexOf(zone), 1); records.delete(zone.id); return result({ id: zone.id }) }
       return result(zone)
@@ -48,8 +55,11 @@ export function createFixtureUpstream() {
     if (dns) {
       const list = records.get(dns[1])
       if (!list) return rejected(404)
+      if (zones.find(zone => zone.id === dns[1])?.account.id !== account.cfAccountId) return rejected()
       const record = list.find(value => value.id === dns[2])
-      if (request.method === 'GET') return dns[2] ? record ? result(record) : rejected(404) : page(list, url)
+      if (request.method === 'GET') return dns[2] ? record ? result(record) : rejected(404) : page(list.filter(record =>
+        (!url.searchParams.has('name.contains') || record.name.includes(url.searchParams.get('name.contains')))
+        && (!url.searchParams.has('type') || record.type === url.searchParams.get('type'))), url)
       if (request.method === 'POST') {
         const body = await request.json()
         const created = { ...body, id: `created-record-${++sequence}`, proxied: body.proxied ?? false, proxiable: ['A', 'AAAA', 'CNAME'].includes(body.type), meta: {} }
@@ -63,6 +73,7 @@ export function createFixtureUpstream() {
     if (worker) {
       const list = domains.get(worker[1])
       if (!list) return rejected(404)
+      if (worker[1] !== account.cfAccountId) return rejected()
       if (request.method === 'GET') return result(list)
       if (request.method === 'PUT') {
         const body = await request.json()

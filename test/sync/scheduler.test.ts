@@ -5,7 +5,7 @@ import { exec, query } from '../../src/db/client'
 import { Budget } from '../../src/services/budget'
 import { withD1Budget } from '../../src/services/d1-budget'
 import { createModuleSyncDeps, createModuleRouteDeps } from '../../src/services/module-deps'
-import { MODULE_REGISTRY } from '../../src/modules/registry'
+import { legacySyncDefinition } from '../helpers/legacy-sync'
 import { runScheduled } from '../../src/index'
 import { SYNC_LIMITS } from '../../src/config'
 import { encryptToken } from '../../src/crypto/token'
@@ -44,7 +44,7 @@ async function qualify(zone: string, module = 'fixture-dns') {
 }
 
 /** 夹具只定义任务结果；作用域选择、进度、预算和审计均走生产服务与真D1。 */
-function definition(id: string, mode: 'account' | 'zone', statuses: Record<string, SyncPageResult['status']> = {}): ModuleDefinition {
+function definition(id: string, mode: 'account' | 'zone', statuses: Record<string, SyncPageResult['status']> = {}): ModuleDefinition & { createSync: NonNullable<ModuleDefinition['createSync']> } {
   return {
     manifest: { id, prefix: `/${id}`, requiresScopes: [], routes: [], auditEvents: [id], sync: { taskId: id, scope: mode } },
     createRoutes: () => new Hono(),
@@ -126,15 +126,50 @@ describe('作用域与退避', () => {
 })
 
 describe('手动调度服务与生产Cron', () => {
+  it('生产Cron只清理登录失败历史，不查询或改写旧资源、轮次及锁', async () => {
+    await seedRun('syncZones', { accountId: 'a' }, { id: 'preserved-partial' })
+    await seedRun('syncWorkerDomains', { accountId: 'b' }, { id: 'preserved-running' })
+    await exec(env.DB, "UPDATE sync_runs SET status='running' WHERE id='preserved-running'")
+    await exec(env.DB, "INSERT INTO sync_locks (name,owner,expires_at) VALUES ('lock:global','old-owner',0)")
+    const now = Math.floor(new Date(clock).getTime() / 1000)
+    await exec(env.DB, "INSERT INTO login_failures (key,failures,window_started_at,blocked_until) VALUES ('old',1,?,0),('current',1,?,0)", now - 100000, now)
+    const tables = ['accounts', 'zones', 'dns_records', 'worker_domains', 'operation_state', 'sync_runs', 'sync_locks', 'audit']
+    const before = await Promise.all(tables.map(table => query(env.DB, `SELECT * FROM ${table}`)))
+    const blocked: string[] = []
+    const db = new Proxy(env.DB, { get(target, property) {
+      if (property === 'prepare') return (sql: string) => {
+        if (/\b(?:FROM|JOIN)\s+(?:zones|dns_records|worker_domains|operation_state|sync_runs|sync_locks)\b/i.test(sql)) { blocked.push(sql); throw new Error('Cron资源访问被禁止') }
+        return target.prepare(sql)
+      }
+      const value = Reflect.get(target, property)
+      return typeof value === 'function' ? value.bind(target) : value
+    } })
+    await runScheduled({ ...env, DB: db, TOKEN_PASSPHRASE: passphrase }, { ...ctx, passThroughOnException() {} } as unknown as ExecutionContext)
+    expect(blocked).toEqual([])
+    expect(vi.mocked(fetch)).not.toHaveBeenCalled()
+    expect(await Promise.all(tables.map(table => query(env.DB, `SELECT * FROM ${table}`)))).toEqual(before)
+    expect(await query(env.DB, 'SELECT key FROM login_failures')).toEqual([{ key: 'current' }])
+  })
+  it('缺活跃sync或工厂的模块不能被调度器自动启动', async () => {
+    const factory = vi.fn(() => { throw new Error('停用工厂不得执行') })
+    const routes: ModuleDefinition['createRoutes'] = () => new Hono()
+    await tick([
+      { manifest: { id: 'no-sync', prefix: '/no-sync', requiresScopes: [], routes: [], auditEvents: [] }, createRoutes: routes, createSync: factory },
+      { manifest: { id: 'no-factory', prefix: '/no-factory', requiresScopes: [], routes: [], auditEvents: [], sync: { taskId: 'never', scope: 'account' } }, createRoutes: routes },
+    ])
+    expect(factory).not.toHaveBeenCalled()
+    expect(await query(env.DB, 'SELECT * FROM sync_runs')).toEqual([])
+  })
   function manual(module: ModuleDefinition, cfLimit = 10, d1Limit = 50) {
     const d1Budget = new Budget(d1Limit)
     const db = withD1Budget(env.DB, d1Budget)
     const deps = createModuleRouteDeps(db, key, new Budget(cfLimit), d1Budget, module)
+    if (deps.scheduleSync === undefined) throw new Error('显式同步夹具缺调度能力')
     const pending: Promise<unknown>[] = []
-    return { deps, pending, ctx: { waitUntil: (promise: Promise<unknown>) => { pending.push(promise) } }, d1Budget }
+    return { deps: { ...deps, scheduleSync: deps.scheduleSync }, pending, ctx: { waitUntil: (promise: Promise<unknown>) => { pending.push(promise) } }, d1Budget }
   }
   it('手动同步只访问所选账号，不按全局快照隐式选择账号', async () => {
-    const selected = manual(MODULE_REGISTRY.find(module => module.manifest.id === 'zone')!)
+    const selected = manual(legacySyncDefinition('zone'))
     expect(await selected.deps.scheduleSync(selected.ctx, { accountId: 'b' })).toBe('queued')
     await Promise.all(selected.pending)
     expect(await query(env.DB, 'SELECT scope_key, status FROM sync_runs'))
@@ -168,7 +203,7 @@ describe('手动调度服务与生产Cron', () => {
   })
   it('真实手动D1绑定成本包含响应预留；最低额度可提交完整页和释放锁', async () => {
     const initial = SYNC_LIMITS.startD1 + SYNC_LIMITS.pageD1 + SYNC_LIMITS.finishD1 + SYNC_LIMITS.manualResponseD1
-    const selected = manual(MODULE_REGISTRY.find(module => module.manifest.id === 'zone')!, 1, initial)
+    const selected = manual(legacySyncDefinition('zone'), 1, initial)
     expect(await selected.deps.scheduleSync(selected.ctx, { accountId: 'a' })).toBe('queued')
     await Promise.all(selected.pending)
     expect(await query(env.DB, 'SELECT status FROM sync_runs')).toEqual([{ status: 'ok' }])

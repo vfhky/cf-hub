@@ -10,6 +10,7 @@ import { acquireLock, releaseLock } from '../../src/sync/lock'
 import { createZoneSync } from '../../src/modules/zone/sync'
 import { createWorkerDomainSync } from '../../src/modules/workers-domain/sync'
 import { createModuleSyncDeps } from '../../src/services/module-deps'
+import { LEGACY_SYNC_MODULES } from '../helpers/legacy-sync'
 import { runScheduled } from '../../src/index'
 import { runMutation } from '../../src/services/mutation'
 import { SYNC_LIMITS } from '../../src/config'
@@ -292,9 +293,9 @@ describe('调度与拥有者边界', () => {
       if (url.searchParams.get('page') === '1') { entered(); await gate }
       return url.pathname.endsWith('/zones') ? page(Number(url.searchParams.get('page'))) : response([])
     })
-    const active = runScheduled({ ...env, DB: first.db, TOKEN_PASSPHRASE: passphrase }, ctx)
+    const active = runScheduled({ ...env, DB: first.db, TOKEN_PASSPHRASE: passphrase }, ctx, LEGACY_SYNC_MODULES)
     await started
-    await runScheduled({ ...env, DB: second.db, TOKEN_PASSPHRASE: passphrase }, ctx)
+    await runScheduled({ ...env, DB: second.db, TOKEN_PASSPHRASE: passphrase }, ctx, LEGACY_SYNC_MODULES)
     const calls = second.calls()
     unblock()
     await active
@@ -302,7 +303,7 @@ describe('调度与拥有者边界', () => {
   })
   it('没有 partial 也为真实注册任务启动新保鲜轮次', async () => {
     fetcher.mockImplementation(async () => response([]))
-    await runScheduled({ ...env, TOKEN_PASSPHRASE: passphrase, D1_QUERY_BUDGET: '100' }, ctx)
+    await runScheduled({ ...env, TOKEN_PASSPHRASE: passphrase, D1_QUERY_BUDGET: '100' }, ctx, LEGACY_SYNC_MODULES)
     expect(fetcher.mock.calls).toHaveLength(4)
     expect((await query<{ status: string }>(env.DB, 'SELECT status FROM sync_runs')).map(r => r.status)).toEqual(['ok', 'ok'])
   })
@@ -311,14 +312,14 @@ describe('调度与拥有者边界', () => {
     await acquireLock(env.DB, 'crashed-owner')
     await exec(env.DB, 'UPDATE sync_locks SET expires_at = 0')
     fetcher.mockImplementation(async () => response([]))
-    await runScheduled({ ...env, TOKEN_PASSPHRASE: passphrase, D1_QUERY_BUDGET: '100' }, ctx)
+    await runScheduled({ ...env, TOKEN_PASSPHRASE: passphrase, D1_QUERY_BUDGET: '100' }, ctx, LEGACY_SYNC_MODULES)
     expect((await row('crashed')).status).toBe('ok')
     expect(fetcher.mock.calls).toHaveLength(4)
   })
   it('多个模块共享一个 CF 预算，不给每个任务重置', async () => {
     for (const task of ['syncZones', 'syncWorkerDomains']) await exec(env.DB, 'INSERT INTO sync_runs (id, task, status, cursor) VALUES (?, ?, ?, ?)', task, task, 'partial', '0')
     fetcher.mockImplementation(async () => response([]))
-    await runScheduled({ ...env, TOKEN_PASSPHRASE: passphrase, SUBREQUEST_BUDGET: '1' }, ctx)
+    await runScheduled({ ...env, TOKEN_PASSPHRASE: passphrase, SUBREQUEST_BUDGET: '1' }, ctx, LEGACY_SYNC_MODULES)
     expect(fetcher.mock.calls).toHaveLength(1)
     expect((await query<{ status: string }>(env.DB, 'SELECT status FROM sync_runs')).map(r => r.status)).toEqual(['partial', 'partial'])
   })
@@ -327,7 +328,7 @@ describe('调度与拥有者边界', () => {
     await exec(env.DB, 'INSERT INTO sync_runs (id, task, status, cursor) VALUES (?, ?, ?, ?)', 'cost-run', 'syncZones', 'partial', '0')
     fetcher.mockImplementation(async () => response([]))
     const observed = observeDb(env.DB)
-    await runScheduled({ ...env, DB: observed.db, TOKEN_PASSPHRASE: passphrase, SUBREQUEST_BUDGET: '1000' }, ctx)
+    await runScheduled({ ...env, DB: observed.db, TOKEN_PASSPHRASE: passphrase, SUBREQUEST_BUDGET: '1000' }, ctx, LEGACY_SYNC_MODULES)
     expect(observed.calls()).toBeLessThanOrEqual(50)
     expect((await query<{ status: string }>(env.DB, 'SELECT status FROM sync_runs')).some(r => r.status === 'partial')).toBe(true)
   })

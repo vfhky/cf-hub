@@ -4,7 +4,8 @@ import worker from '../../src/index'
 import { exec, query } from '../../src/db/client'
 import { clearMeta, seedSetup } from '../helpers/seed'
 import { issueSession } from '../../src/auth/session'
-import { getSessionSecret } from '../../src/services/secrets'
+import { getEncKey, getSessionSecret } from '../../src/services/secrets'
+import { encryptToken } from '../../src/crypto/token'
 import { MODULE_REGISTRY } from '../../src/modules/registry'
 import { loginPage } from '../../src/views/login'
 import { setupPage } from '../../src/views/setup'
@@ -41,35 +42,40 @@ beforeEach(async () => {
   await seedSetup(env.DB, { username: 'fixture', password: 'fixture-password-for-workspace-view-suite', passphrase })
   ;(env as unknown as Record<string, unknown>).TOKEN_PASSPHRASE = passphrase
   cookie = (await issueSession(env.DB, 'fixture', await getSessionSecret(env.DB))).cookie.split(';')[0]!
-  for (const id of ['a', 'b']) await exec(env.DB, `INSERT INTO accounts (id, name, cf_account_id, token_cipher, nonce)
-    VALUES (?, ?, ?, 'fixture-cipher-not-a-secret', 'fixture-nonce')`, id, `${id}-账号`, `cf-${id}`)
+  const key = await getEncKey(env.DB, passphrase)
+  for (const id of ['a', 'b']) {
+    const sealed = await encryptToken(key, id, `fixture-token-${id}`)
+    await exec(env.DB, 'INSERT INTO accounts (id, name, cf_account_id, token_cipher, nonce) VALUES (?, ?, ?, ?, ?)', id, `${id}-账号`, `cf-${id}`, sealed.cipher, sealed.nonce)
+  }
   vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('页面不得访问CF') }))
 })
 afterEach(() => vi.unstubAllGlobals())
 
 describe('公共布局与导航SSOT', () => {
-  it('seven_categories_share_layout：核心及模块导航从纯元数据生成七类', async () => {
+  it('five_categories_share_layout：DNS归域名且同步历史退出主导航', async () => {
     const { workspacePage } = await layout()
     const { buildNavigation } = await navigation()
     const items = buildNavigation(MODULE_REGISTRY.map(module => module.manifest))
     const html = workspacePage({ title: '工作台', context: { accounts: [{ id: 'a', name: '账号A' }],
       accountId: 'a', confirmToken: 'fixture-confirm', navigation: items }, breadcrumbs: [], content: '<p>正文</p>' })
-    for (const label of ['总览', '账号管理', '域名管理', 'DNS 解析', 'Workers 自定义域', '同步任务', '审计日志']) expect(html).toContain(label)
-    expect(items).toHaveLength(7)
+    for (const label of ['总览', '账号管理', '域名管理', 'Workers 自定义域', '审计日志']) expect(html).toContain(label)
+    expect(items.map(item => item.prefix)).toEqual(['/dashboard', '/accounts', '/zones', '/worker-domains', '/audit'])
+    expect(html).not.toContain('DNS 解析')
+    expect(html).not.toContain('同步任务')
     expect(html).toContain('aria-label="主导航"')
     expect(html).toContain('href="#main-content"')
     expect(html).toContain('id="main-content"')
     expect(html).toContain('method="post" action="/logout"')
   })
   it('account_switch_clears_zone：切换账号走模块根GET，清除记录/分页/Zone上下文', async () => {
-    const { workspacePage, resourceUrl } = await layout()
-    const context = { accounts: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }], accountId: 'a',
-      confirmToken: 'fixture-confirm', navigation: (await navigation()).buildNavigation(MODULE_REGISTRY.map(module => module.manifest)) }
+    const { workspacePage, resourceUrl, basicWorkspaceContext } = await layout()
+    const context = basicWorkspaceContext([{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }], 'fixture-confirm', 'a')
     const html = workspacePage({ title: 'DNS', context, activePath: '/dns-records', breadcrumbs: [], content: '' })
     const form = html.match(/<form[^>]*id="account-context"[\s\S]*?<\/form>/)?.[0]
-    expect(form).toContain('method="get" action="/dns-records"')
+    expect(form).toContain('method="get" action="/zones"')
     expect(form).toContain('name="account"')
-    expect(form).not.toMatch(/name="(?:zone|record|page)"/)
+    expect(form).not.toMatch(/name="(?:zone|record|page|q|type)"/)
+    expect(html.match(/<a[^>]*aria-current="page"[^>]*>/g)).toEqual(['<a href="/zones?account=a" aria-current="page">'])
     expect(resourceUrl('/zones', context, { q: 'a & b', page: '2' })).toBe('/zones?account=a&q=a+%26+b&page=2')
     expect(() => resourceUrl('//outside.example.test', context)).toThrow()
     expect(() => resourceUrl('https://outside.example.test', context)).toThrow()
@@ -125,6 +131,8 @@ describe('公共布局与导航SSOT', () => {
       env.DB.prepare("INSERT INTO worker_domains (account_id, domain, worker_name, status, domain_id) VALUES ('a', 'only-a.example.test', 'fixture', 'enabled', 'domain-a')"),
       env.DB.prepare("INSERT INTO worker_domains (account_id, domain, worker_name, status, domain_id) VALUES ('b', 'only-b.example.test', 'fixture', 'enabled', 'domain-b')"),
     ])
+    if (path === '/zones') vi.stubGlobal('fetch', vi.fn(async () => Response.json({ success: true, result: [{ id: 'zone-b', name: 'only-b.example.test', account: { id: 'cf-b' }, status: 'active', paused: false }] })))
+    else vi.stubGlobal('fetch', vi.fn(async () => Response.json({ success: true, result: [{ id: 'domain-b', hostname: 'only-b.example.test', service: 'fixture', enabled: true }] })))
     const response = await get(`${path}?account=b`)
     const html = await response.text()
     expect(response.status).toBe(200)
@@ -132,7 +140,7 @@ describe('公共布局与导航SSOT', () => {
     expect(html).not.toContain('only-a.example.test')
     expect(html).toContain('<option value="b" selected>')
     expect(html).toContain('href="/zones?account=b"')
-    expect(vi.mocked(fetch)).not.toHaveBeenCalled()
+    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1)
   })
   it('/accounts是实际只读列表及确认表单入口，不再重定向总览', async () => {
     const response = await get('/accounts')
@@ -151,6 +159,53 @@ describe('公共布局与导航SSOT', () => {
     expect(table).toContain('cf-b')
     expect(table).not.toContain('cf-a')
     expect(html).toContain('<option value="b" selected>')
+    expect(vi.mocked(fetch)).not.toHaveBeenCalled()
+  })
+  it.each(['/accounts', '/accounts/a', '/dashboard'])('%s只读本地账号，禁止查询旧资源表或展示副本计数', async path => {
+    await exec(env.DB, "INSERT INTO zones (account_id, zone_id, name, status) VALUES ('a', 'old', 'old.example.test', 'active')")
+    await exec(env.DB, "INSERT INTO operation_state (module, account_id, scope_id, operation, result, http_status, checked_at) VALUES ('zone','a','','read','ok',200,'2026-01-01T00:00:00Z')")
+    const blocked: string[] = []
+    const db = new Proxy(env.DB, { get(target, property) {
+      if (property === 'prepare') return (sql: string) => {
+        if (/\b(?:FROM|JOIN)\s+(?:zones|dns_records|worker_domains)\b/i.test(sql)) {
+          blocked.push(sql); throw new Error('旧资源查询被禁止')
+        }
+        return target.prepare(sql)
+      }
+      const value = Reflect.get(target, property)
+      return typeof value === 'function' ? value.bind(target) : value
+    } })
+    const response = await worker.fetch(new Request(`https://workspace.example.test${path}`, { headers: { cookie } }), { ...env, DB: db }, createExecutionContext())
+    const html = await response.text()
+    expect(blocked).toEqual([])
+    expect(response.status).toBe(200)
+    expect(html).not.toContain('old.example.test')
+    expect(html).not.toContain('Zone 缓存')
+    if (path !== '/accounts') expect(html).toContain('未查询')
+    expect(html).not.toMatch(/data-label="(?:Zone|Workers|DNS)">\d/)
+    expect(vi.mocked(fetch)).not.toHaveBeenCalled()
+  })
+  it.each(['/dns-records?account=a&zone=zone-a', '/dns-records/record-a?account=a&zone=zone-a', '/dns-records/record-a/edit?account=a&zone=zone-a', '/dns-records/new?account=a&zone=zone-a'])('DNS页面%s只高亮域名分类并保留清晰面包屑', async path => {
+    const record = { id: 'record-a', type: 'A', name: 'www.example.test', content: '192.0.2.1', ttl: 1, proxied: false, proxiable: true }
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request) => Response.json({ success: true, result: String(url).includes('/dns_records')
+      ? (String(url).includes('/dns_records/record-a') ? record : [record])
+      : { id: 'zone-a', name: 'example.test', account: { id: 'cf-a' }, status: 'active', paused: false } })))
+    const response = await get(path), html = await response.text()
+    expect(response.status).toBe(200)
+    expect(html.match(/<a[^>]*aria-current="page"[^>]*>/g)).toEqual(['<a href="/zones?account=a" aria-current="page">'])
+    expect(html.match(/<form[^>]*id="account-context"[\s\S]*?<\/form>/)?.[0]).toContain('action="/zones"')
+    expect(html.match(/<nav class="breadcrumbs"[\s\S]*?<\/nav>/)?.[0]).toContain('域名管理')
+  })
+  it('域名名称默认打开DNS，设置旧深链接独立保留', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ success: true, result: [{ id: 'zone-a', name: 'example.test', account: { id: 'cf-a' }, status: 'active', paused: false }] })))
+    const html = await (await get('/zones?account=a')).text()
+    expect(html).toContain('<a href="/dns-records?account=a&amp;zone=zone-a">example.test</a>')
+    expect(html).toContain('href="/zones/zone-a?account=a">域名设置</a>')
+  })
+  it.each(['/sync-runs', '/logout', '/dns-records', '/dns-records/count?account=a&zone=zone-a'])('隐藏菜单不取消%s鉴权', async path => {
+    const response = await get(path, false)
+    expect(response.status).toBe(302)
+    expect(response.headers.get('location')).toBe('/login')
     expect(vi.mocked(fetch)).not.toHaveBeenCalled()
   })
   it('总览显示聚合统计和账号跳转，不含资源写表单或加载全部记录', async () => {
@@ -186,10 +241,13 @@ describe('只读模型、有界分页与真实页面', () => {
   it.each(['/zones', '/worker-domains'])('%s真实列表每页50条，分页保留筛选且资源账号名不被顶栏截断', async path => {
     await env.DB.batch(Array.from({ length: 55 }, (_, i) => env.DB.prepare(`INSERT INTO accounts (id, name, cf_account_id, token_cipher, nonce)
       VALUES (?, ?, ?, 'fixture-cipher-not-a-secret', 'fixture-nonce')`).bind(`extra-${i}`, `extra-${String(i).padStart(3, '0')}`, `cf-extra-${i}`)))
-    await exec(env.DB, "INSERT INTO accounts (id, name, cf_account_id, token_cipher, nonce) VALUES ('tail', 'zz-last-account', 'cf-tail', 'fixture-cipher-not-a-secret', 'fixture-nonce')")
+    const sealed = await encryptToken(await getEncKey(env.DB, passphrase), 'tail', 'fixture-token-tail')
+    await exec(env.DB, "INSERT INTO accounts (id, name, cf_account_id, token_cipher, nonce) VALUES ('tail', 'zz-last-account', 'cf-tail', ?, ?)", sealed.cipher, sealed.nonce)
     await env.DB.batch(Array.from({ length: 107 }, (_, i) => path === '/zones'
       ? env.DB.prepare("INSERT INTO zones (account_id, zone_id, name, status) VALUES ('tail', ?, ?, 'active')").bind(`z-${i}`, `resource-${String(i).padStart(3, '0')}.example.test`)
       : env.DB.prepare("INSERT INTO worker_domains (account_id, domain, worker_name, status, domain_id) VALUES ('tail', ?, 'fixture', 'enabled', ?)").bind(`resource-${String(i).padStart(3, '0')}.example.test`, `d-${i}`)))
+    if (path === '/zones') vi.stubGlobal('fetch', vi.fn(async () => Response.json({ success: true, result: Array.from({ length: 50 }, (_, i) => ({ id: `z-${i + 50}`, name: `resource-${String(i + 50).padStart(3, '0')}.example.test`, account: { id: 'cf-tail' }, status: 'active', paused: false })) })))
+    else vi.stubGlobal('fetch', vi.fn(async () => Response.json({ success: true, result: Array.from({ length: 107 }, (_, i) => ({ id: `d-${i}`, hostname: `resource-${String(i).padStart(3, '0')}.example.test`, service: 'fixture', enabled: true })) })))
     const html = await (await get(`${path}?account=tail&q=resource&page=2`)).text()
     const rows = [...html.matchAll(/<tr>[\s\S]*?<\/tr>/g)].filter(row => row[0].includes('.example.test'))
     expect(rows).toHaveLength(50)
@@ -198,14 +256,20 @@ describe('只读模型、有界分页与真实页面', () => {
     expect(rows.every(row => row[0].includes('zz-last-account'))).toBe(true)
     expect(html).toContain('<option value="tail" selected>')
     expect(html).toContain(`href="${path}?account=tail&amp;q=resource&amp;page=3"`)
-    const global = await (await get(`${path}?q=resource&page=3`)).text()
-    expect(global).toContain('zz-last-account')
-    expect(vi.mocked(fetch)).not.toHaveBeenCalled()
+    if (path === '/worker-domains') {
+      const global = await (await get(`${path}?q=resource&page=3`)).text()
+      expect(global).toContain('请先选择账号')
+    } else {
+      expect(await (await get('/zones?q=resource&page=3')).text()).toContain('请选择账号')
+    }
+    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1)
   })
   it('账号概要由D1聚合，不加载凭据或用空列表伪造完整读取成功', async () => {
     const api = await workspace()
     const overview = await api.loadAccountOverview(env.DB, 'a')
-    expect(overview?.zoneCount).toBe(0)
+    expect(overview).not.toHaveProperty('zoneCount')
+    expect(overview).not.toHaveProperty('workerDomainCount')
+    expect(overview).not.toHaveProperty('dnsRecordCount')
     expect(overview).not.toHaveProperty('token_cipher')
     expect(overview).not.toHaveProperty('nonce')
     expect(await api.loadAccountOverview(env.DB, 'missing')).toBeUndefined()

@@ -20,7 +20,7 @@ import { logoutRoute } from './auth/logout'
 import { setupRoute, setupNamespaceGate } from './setup/routes'
 import { APP_CSS } from './views/styles'
 import { APP_JS } from './views/assets'
-import { CORE_NAVIGATION, buildNavigation } from './views/navigation'
+import { CORE_ROUTES, buildNavigation, buildNavigationGroups } from './views/navigation'
 import { overviewPage } from './views/overview'
 import { loadWorkspaceAccounts, listWorkspaceAccounts, loadOverviewTotals, readWorkspaceOperations, listSyncRuns, listAudit, parsePage, WorkspaceContextError } from './services/workspace'
 import { syncRunsPage, auditPage } from './views/history'
@@ -34,7 +34,8 @@ import { withD1Budget } from './services/d1-budget'
 import { runScheduledTasks } from './sync/scheduler'
 import { MODULE_REGISTRY } from './modules/registry'
 import type { ModuleDefinition } from './modules/types'
-import { createModuleSyncDeps, createModuleRouteDeps } from './services/module-deps'
+import { createModuleSyncDeps, createModuleRouteDeps, createLiveReadDeps } from './services/module-deps'
+import { liveDataScript } from './views/live-data'
 import type { Env, Variables } from './app-types'
 export type { Env, Variables } from './app-types'
 import { securityHeaders, withSecurityHeaders, errorRedaction } from './middleware/security'
@@ -59,7 +60,7 @@ function configErrorResponse(): Response {
 }
 
 /**
- * Cron 主体：优先恢复活动轮次，否则新建模块保鲜轮次；两类预算每调用共享。
+ * Cron 主体：维护登录失败历史，仅派发显式活跃的同步能力；两类预算每调用共享。
  *
  * `modules` 可注入（默认生产注册表），供测试喂夹具模块走同一份派发逻辑。
  */
@@ -158,7 +159,7 @@ export default {
       }),
     )
 
-    app.get('/assets/app.js', c => c.body(APP_JS, 200, {
+    app.get('/assets/app.js', c => c.body(`${APP_JS}\n${liveDataScript(config.LIVE_READ_CONCURRENCY)}`, 200, {
       'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'public, max-age=3600',
     }))
 
@@ -168,7 +169,7 @@ export default {
     // 核心路由显式保护；模块前缀来自同一注册表，在挂载模块路由前统一注册。
     // TrieRouter 的 /prefix/* 同时覆盖前缀本身及子路径，只注册一次，避免重复续期鉴权。
     const authMw = authMiddleware({ db, sessionSecret })
-    const PROTECTED_PREFIXES = [...new Set([...CORE_NAVIGATION.map(item => item.prefix), '/logout', ...modules.map(definition => definition.manifest.prefix)])]
+    const PROTECTED_PREFIXES = [...new Set([...CORE_ROUTES.filter(route => route.protected).map(route => route.prefix), ...modules.map(definition => definition.manifest.prefix)])]
     for (const prefix of PROTECTED_PREFIXES) {
       app.use(`${prefix}/*`, authMw)
     }
@@ -200,12 +201,12 @@ export default {
 
     // 账号管理（spec §7.2）：添加/删除 Cloudflare 账号，Token 只以密文落库。
     const budget = new Budget(config.SUBREQUEST_BUDGET)
-    app.route('/accounts', accountsRoutes({ db, tokenEncKey, budget }))
+    app.route('/accounts', accountsRoutes({ db, tokenEncKey, budget, live: createLiveReadDeps(db, tokenEncKey, budget, config) }))
 
     // 路由与同步工厂共用注册表；实际 D1 提交、密钥及预算由服务闭包持有。
     for (const definition of modules) {
       app.route(definition.manifest.prefix, definition.createRoutes(
-        createModuleRouteDeps(db, tokenEncKey, budget, d1Budget, definition),
+        createModuleRouteDeps(db, tokenEncKey, budget, d1Budget, definition, config),
       ))
     }
 
@@ -213,7 +214,7 @@ export default {
     // 仪表盘——否则用户登录后撞 404，跨账号视图（产品全部意义）反而不可达。
     app.get('/', (c) => c.redirect('/dashboard'))
 
-    // 总览只聚合D1缓存；行数量与实际调用证据不能相互代替。
+    // 首屏只查本地账号；资源数量由独立的实时查询获取。
     app.get('/dashboard', async c => {
       const accountId = c.req.query('account') || undefined
       const [accounts, page, totals] = await Promise.all([
@@ -221,7 +222,8 @@ export default {
       ])
       const states = await readWorkspaceOperations(db, page.rows.map(row => row.id), modules.map(module => module.manifest.id))
       const confirmToken = c.get('confirmationToken')
-      const response = c.html(overviewPage({ accounts, accountId, confirmToken, navigation: buildNavigation(modules.map(module => module.manifest)) }, page, totals, states))
+      const manifests = modules.map(module => module.manifest)
+      const response = c.html(overviewPage({ accounts, accountId, confirmToken, navigation: buildNavigation(manifests), navigationGroups: buildNavigationGroups(manifests) }, page, totals, states))
       setConfirmationCookies(response.headers, confirmToken)
       return response
     })

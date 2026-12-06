@@ -1,7 +1,8 @@
 /** 本地真实 D1 验证预算、拥有者互斥与持久页游标；Cron 使用生产同一派发路径。 */
 import { describe, it, expect, beforeEach, inject } from 'vitest'
 import { env, applyD1Migrations } from 'cloudflare:test'
-import worker, { runScheduled } from '../../src/index'
+import { runScheduled } from '../../src/index'
+import { LEGACY_SYNC_MODULES } from '../helpers/legacy-sync'
 import { exec, query } from '../../src/db/client'
 import { Budget } from '../../src/services/budget'
 import { seedSetup, clearMeta } from '../helpers/seed'
@@ -35,7 +36,7 @@ function task(keys: string[], run: (id: string, budget: Budget) => Promise<void>
 }
 function fixture(sync: SyncTaskDef): ModuleDefinition {
   return {
-    manifest: { id: '__fixture__', prefix: '/fixture', requiresScopes: [], routes: [], auditEvents: [] },
+    manifest: { id: '__fixture__', prefix: '/fixture', requiresScopes: [], routes: [], auditEvents: [], sync: { taskId: sync.taskId, scope: 'account' } },
     createRoutes: () => new Hono(),
     createSync: () => sync,
   }
@@ -175,7 +176,7 @@ describe('持久页执行器', () => {
   })
 })
 
-describe('Cron 生产派发路径', () => {
+describe('Cron显式历史能力派发路径', () => {
   it('partial JSON 从持久位置续跑，并保留轮次ID', async () => {
     await exec(env.DB, 'INSERT INTO sync_runs (id, task, status, cursor) VALUES (?, ?, ?, ?)', 'resume', FIXTURE_TASK_ID, 'partial', '{"version":1,"accounts":["w0","w1","w2","w3"],"accountIndex":2,"page":1}')
     const processed: string[] = []
@@ -185,9 +186,8 @@ describe('Cron 生产派发路径', () => {
     expect((await runRow('resume'))?.cursor).toBeNull()
     expect(await lockRow()).toBeUndefined()
   })
-  it('真实 handler 空账号也保留两个模块成功保鲜轮次，无CF调用', async () => {
-    const controller = { scheduledTime: Date.now(), cron: '17 * * * *', noRetry: () => {} }
-    await worker.scheduled!(controller as unknown as ScheduledController, env, fakeCtx())
+  it('显式历史工厂空账号保留两个成功轮次，无CF调用', async () => {
+    await runScheduled(env, fakeCtx(), LEGACY_SYNC_MODULES)
     expect((await query<{ status: string }>(env.DB, 'SELECT status FROM sync_runs')).map(row => row.status)).toEqual(['ok', 'ok'])
   })
   it('无 partial 也创建新保鲜轮次', async () => {

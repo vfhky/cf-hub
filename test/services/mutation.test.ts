@@ -111,6 +111,41 @@ beforeEach(async () => {
   await exec(db, 'DELETE FROM audit')
 })
 
+describe('实时业务变更的外部应用状态', () => {
+  const liveOutcome = (): MutationOutcome => ({ statements: [], cfApplied: true,
+    audit: { action: 'zone.pause', target: 'zone_1', result: 'ok' }, html: 'live-ok', cfSummary: 'cf:status=200' })
+  it('audit_failure_keeps_cf_applied_without_retry', async () => {
+    db = createMemoryDb({ failAuditWrites: true }); db.defineSchema()
+    const apply = vi.fn(async () => liveOutcome())
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const result = await runMutation(req(), apply)
+      expect(result.status).toBe('failed'); expect(result.cfApplied).toBe(true)
+      expect(result.html).toContain('CF已应用但本地审计未完成')
+      expect(result.auditFailed).toBe(true); expect(apply).toHaveBeenCalledTimes(1)
+      expect(log).toHaveBeenCalledWith('audit write failed request_id=req_test_1')
+    } finally { log.mockRestore() }
+  })
+  it('成功无资源语句仍提交审计并保留已应用标记', async () => {
+    const result = await runMutation(req(), async () => liveOutcome())
+    expect(result).toMatchObject({ status: 'ok', cfApplied: true, html: 'live-ok' })
+    expect(await zoneCount()).toBe(0)
+    expect(await auditRows()).toHaveLength(1)
+  })
+  it('前置校验失败没有已应用结论', async () => {
+    const result = await runMutation(req(), async () => ({ statements: [],
+      audit: { action: 'zone.pause', target: 'zone_1', result: 'failed' }, html: 'rejected-upstream' }))
+    expect(result.cfApplied).not.toBe(true)
+    expect(result.html).not.toContain('CF已应用')
+  })
+  it('确认失败不执行外部业务，也不生成已应用结论', async () => {
+    const apply = vi.fn(async () => liveOutcome())
+    const result = await runMutation(req({ confirmToken: 'wrong' }), apply)
+    expect(result.status).toBe('rejected'); expect(apply).not.toHaveBeenCalled()
+    expect(result.cfApplied).not.toBe(true); expect(await auditRows()).toEqual([])
+  })
+})
+
 describe('二次确认 token 校验（先于任何 CF 调用）', () => {
   it('表单与Cookie相同但不等于当前会话期望值，必须拒绝', async () => {
     const result = await runMutation({ ...req(), confirmToken: 'attacker-chosen', expectedConfirmToken: 'attacker-chosen', sessionConfirmToken: CONFIRM_TOKEN }, applyZone)
@@ -432,6 +467,13 @@ describe('真实D1：变更、审计和缓存版本同事务', () => {
     statements: [env.DB.prepare(`INSERT INTO zones (account_id, zone_id, name, status)
       VALUES ('fixture-account', 'fixture-zone', 'example.test', 'active')`)],
     cacheScopes: [scope], audit: { action: 'zone.create', target: 'fixture-zone', result: 'ok' as const }, html: 'ok',
+  })
+  it('无资源副本写入的成功业务不递增缓存版本', async () => {
+    const result = await runMutation(realReq(), async () => ({ statements: [], cfApplied: true,
+      audit: { action: 'zone.pause', target: 'fixture-zone', result: 'ok' }, html: 'ok' }))
+    expect(result).toMatchObject({ status: 'ok', cfApplied: true })
+    expect(await getCacheVersion(env.DB, scope)).toBe(0)
+    expect(await query(env.DB, 'SELECT result FROM audit')).toEqual([{ result: 'ok' }])
   })
   it('成功按显式缓存作用域递增，不根据 audit.account 推断', async () => {
     expect((await runMutation(realReq(), create)).status).toBe('ok')

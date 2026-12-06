@@ -5,8 +5,7 @@ import { Budget } from '../../src/services/budget'
 import { createModuleSyncDeps, createModuleRouteDeps } from '../../src/services/module-deps'
 import { withD1Budget } from '../../src/services/d1-budget'
 import { SYNC_LIMITS } from '../../src/config'
-import { dnsManifest } from '../../src/modules/dns/manifest'
-import { Hono } from 'hono'
+import { legacySyncDefinition } from '../helpers/legacy-sync'
 import { runSync } from '../../src/sync/runner'
 import { encryptToken } from '../../src/crypto/token'
 import { getEncKey } from '../../src/services/secrets'
@@ -73,11 +72,11 @@ describe('严格Zone前置归属与共享CF预算', () => {
     expect(await query(env.DB, 'SELECT module FROM operation_state')).toHaveLength(0)
   })
   it('真实手动DNS入口在最低可执行D1额度仍保留响应预算并释放锁', async () => {
-    const syncApi = await import('../../src/modules/dns/sync')
     const limit = SYNC_LIMITS.startD1 + SYNC_LIMITS.pageD1 + SYNC_LIMITS.finishD1 + SYNC_LIMITS.manualResponseD1
     const d1Budget = new Budget(limit)
     const deps = createModuleRouteDeps(withD1Budget(env.DB, d1Budget), key, new Budget(2), d1Budget,
-      { manifest: dnsManifest, createRoutes: () => new Hono(), createSync: syncApi.createDnsSync })
+      legacySyncDefinition('dns-records'))
+    if (deps.scheduleSync === undefined) throw new Error('显式DNS同步夹具缺调度能力')
     const pending: Promise<unknown>[] = []
     const state = await deps.scheduleSync({ waitUntil: promise => { pending.push(promise) } }, { accountId: 'a', zoneId: 'x' })
     expect(state).toBe('queued')

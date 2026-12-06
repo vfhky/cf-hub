@@ -51,13 +51,13 @@ describe('真实只读验收安全契约', () => {
     duplicate = true
     await expect(module.readReadonlyPages(reader, '/zones')).rejects.toThrow('官方只读快照无效')
   })
-  it('DNS对账核对三元身份、全部列与完整JSON，忽略对象键顺序', async () => {
+  it('DNS实时结果对账核对全部字段与完整JSON，忽略对象键顺序', async () => {
     const module = await api()
     const record = { id: 'fixture-record', type: 'TXT', name: 'fixture.example.test', content: '', ttl: 1, proxied: false, proxiable: false, comment: 'fixture-comment', meta: {} }
-    const cached = { account_id: 'local-a', zone_id: 'fixture-zone', record_id: record.id, type: record.type, name: record.name, content: '', ttl: 1, priority: null, proxied: 0, proxiable: 0, record_json: JSON.stringify(Object.fromEntries(Object.entries(record).reverse())) }
-    const target = { accountId: 'local-a', zoneId: 'fixture-zone' }
-    expect(module.dnsSnapshotMatches([cached], [record], target, parseDnsRecord)).toBe(true)
-    for (const changed of [{ ...cached, account_id: 'local-b' }, { ...cached, zone_id: 'other' }, { ...cached, ttl: 300 }, { ...cached, record_json: JSON.stringify({ ...record, comment: '' }) }]) expect(module.dnsSnapshotMatches([changed], [record], target, parseDnsRecord)).toBe(false)
-    expect(module.dnsSnapshotMatches([], [record], target, parseDnsRecord)).toBe(false)
+    const live = parseDnsRecord(Object.fromEntries(Object.entries(record).reverse()))
+    expect(module.dnsLivePageMatches([live], [record], parseDnsRecord)).toBe(true)
+    for (const changed of [{ ...live, id: 'other' }, { ...live, ttl: 300 }, { ...live, raw: { ...record, comment: '' } }]) expect(module.dnsLivePageMatches([changed], [record], parseDnsRecord)).toBe(false)
+    expect(module.dnsLivePageMatches([], [record], parseDnsRecord)).toBe(false)
+    expect(module.dnsLivePageMatches([live, live], [record, record], parseDnsRecord)).toBe(false)
   })
 })

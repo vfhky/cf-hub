@@ -20,6 +20,11 @@ export type RequiredSecret = (typeof REQUIRED_SECRETS)[number]
 export const DEFAULT_SUBREQUEST_BUDGET = 50
 export const DEFAULT_D1_QUERY_BUDGET = 50
 export const WORKSPACE_PAGE_SIZE = 50 as const
+export const DEFAULT_LIVE_READ_LIMITS = Object.freeze({
+  CF_READ_TIMEOUT_MS: 8000,
+  LIVE_READ_CONCURRENCY: 3,
+  DNS_COUNT_PAGE_SIZE: 1,
+})
 
 /** 同步片段的控制参数与预留成本；CF额度仍来自每调用共享Budget。 */
 export const SYNC_LIMITS = Object.freeze({
@@ -50,6 +55,9 @@ export interface Config {
   SUBREQUEST_BUDGET: number
   /** 一次 fetch/scheduled 的 D1 绑定调用额度，与 CF HTTP 额度独立。 */
   D1_QUERY_BUDGET: number
+  CF_READ_TIMEOUT_MS: number
+  LIVE_READ_CONCURRENCY: number
+  DNS_COUNT_PAGE_SIZE: number
 }
 
 /** 配置错误。消息只含 secret 名，绝不含值（防 A1 泄露）。 */
@@ -70,6 +78,9 @@ export interface ConfigEnv {
   TOKEN_PASSPHRASE?: string
   SUBREQUEST_BUDGET?: string
   D1_QUERY_BUDGET?: string
+  CF_READ_TIMEOUT_MS?: string
+  LIVE_READ_CONCURRENCY?: string
+  DNS_COUNT_PAGE_SIZE?: string
 }
 
 function requireSecret(env: ConfigEnv, name: RequiredSecret): string {
@@ -94,6 +105,12 @@ function parseBudget(raw: string | undefined, name: string, fallback: number): n
   return budget
 }
 
+function parseReadLimit(raw: string | undefined, name: string, fallback: number, min: number, max: number): number {
+  const value = parseBudget(raw, name, fallback)
+  if (value < min || value > max) throw new ConfigError(`${name} 超出允许范围`)
+  return value
+}
+
 export function loadConfig(env: ConfigEnv): Config {
   const tokenPassphrase = requireSecret(env, 'TOKEN_PASSPHRASE')
   // 10k 迭代下抗暴破靠口令熵（非迭代数），故强制 ≥32 字符；短口令是配置错误而非"放行"。
@@ -105,6 +122,9 @@ export function loadConfig(env: ConfigEnv): Config {
     TOKEN_PASSPHRASE: tokenPassphrase,
     SUBREQUEST_BUDGET: parseBudget(env.SUBREQUEST_BUDGET, 'SUBREQUEST_BUDGET', DEFAULT_SUBREQUEST_BUDGET),
     D1_QUERY_BUDGET: parseBudget(env.D1_QUERY_BUDGET, 'D1_QUERY_BUDGET', DEFAULT_D1_QUERY_BUDGET),
+    CF_READ_TIMEOUT_MS: parseReadLimit(env.CF_READ_TIMEOUT_MS, 'CF_READ_TIMEOUT_MS', DEFAULT_LIVE_READ_LIMITS.CF_READ_TIMEOUT_MS, 1000, 30000),
+    LIVE_READ_CONCURRENCY: parseReadLimit(env.LIVE_READ_CONCURRENCY, 'LIVE_READ_CONCURRENCY', DEFAULT_LIVE_READ_LIMITS.LIVE_READ_CONCURRENCY, 1, 3),
+    DNS_COUNT_PAGE_SIZE: parseReadLimit(env.DNS_COUNT_PAGE_SIZE, 'DNS_COUNT_PAGE_SIZE', DEFAULT_LIVE_READ_LIMITS.DNS_COUNT_PAGE_SIZE, 1, 50),
   }
   return config
 }

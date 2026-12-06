@@ -116,7 +116,7 @@ describe('会话绑定确认与真实表单', () => {
   })
   it('同一会话跨页面及重复GET不轮换确认 token，多标签页仍可提交', async () => {
     const tokens: string[] = []
-    for (const path of ['/zones', '/accounts/new', '/worker-domains', '/zones']) {
+    for (const path of ['/zones/new', '/accounts/new', '/zones/new', '/accounts/new']) {
       const html = await (await SELF.fetch(`https://x${path}`, { headers: { cookie } })).text()
       tokens.push(/name="confirm_token" value="([^"]+)"/.exec(html)?.[1] ?? '')
     }

@@ -12,11 +12,13 @@
 import { escapeHtml } from './html'
 import { basicWorkspaceContext, workspacePage, resourceUrl, type WorkspaceContext } from './layout'
 import { pagination } from './components'
-import type { Page, AccountOverview } from '../services/workspace'
+import type { Page } from '../services/workspace'
+import type { AccountRow } from '../services/cache-types'
 import type { OperationState } from '../services/operation-state'
 import { accountOperationNote } from './operation-note'
 import { panel, statusBadge } from './components'
 import { CF_SCOPES } from '../integrations/cf/scopes'
+import { liveResourcePlaceholder, liveAccountActions } from './live-summary'
 
 /** 账号面板要渲染的一行（**不含密文/nonce**）。 */
 export interface AccountRowView {
@@ -107,18 +109,18 @@ ${error === undefined ? '' : `<p class="error" role="alert">${escapeHtml(error)}
 </section>`
 }
 
-/** 账号详情只展示聚合缓存与持久操作证据，不包含凭据。 */
-export function accountDetailPage(context: WorkspaceContext, account: AccountOverview, states: OperationState[]): string {
+/** 账号详情只展示本地身份与明确标注的历史证据，不读取资源副本。 */
+export function accountDetailPage(context: WorkspaceContext, account: AccountRow, states: OperationState[]): string {
   return workspacePage({ context, title: account.name, activePath: '/accounts',
     breadcrumbs: [{ label: '账号管理', href: '/accounts' }, { label: account.name }],
-    lede: '账号凭据不展示；缓存数量不是权限验证结果。',
-    content: panel('账号概要', `<div class="panel-body"><dl><dt>CF Account ID</dt><dd>${escapeHtml(account.cf_account_id)}</dd>
-      <dt>Zone 缓存</dt><dd>${account.zoneCount}</dd><dt>Workers 自定义域</dt><dd>${account.workerDomainCount}</dd>
-      <dt>DNS 记录缓存</dt><dd>${account.dnsRecordCount}</dd></dl>
-      <p>${statusBadge(accountOperationNote(account, states) ?? '权限未验证')}</p>
-      <div class="cell-actions"><a class="btn" href="${escapeHtml(resourceUrl('/zones', context))}">管理域名</a>
+    lede: '账号凭据不展示；资源数量按需实时查询，历史记录不代表当前权限。',
+    content: panel('账号概要', `<div class="panel-body" data-live-account="${escapeHtml(account.id)}" data-live-label="${escapeHtml(account.name)}"><dl><dt>CF Account ID</dt><dd>${escapeHtml(account.cf_account_id)}</dd>
+      <dt>Zone</dt><dd>${liveResourcePlaceholder('zones')}</dd><dt>Workers 自定义域</dt><dd>${liveResourcePlaceholder('workers')}</dd>
+      <dt>DNS 记录</dt><dd>${liveResourcePlaceholder('dns')}</dd></dl>
+      <p>历史记录：${statusBadge(accountOperationNote(account, states) ?? '权限未验证')}</p>
+      <div class="cell-actions">${liveAccountActions(account.id)}<a class="btn" href="${escapeHtml(resourceUrl('/zones', context))}">管理域名</a>
       <a class="btn" href="${escapeHtml(resourceUrl('/worker-domains', context))}">Workers 自定义域</a>
-      <a class="btn" href="${escapeHtml(resourceUrl('/sync-runs', context))}">同步任务</a></div></div>`),
+      <a class="btn" href="${escapeHtml(resourceUrl('/sync-runs', context))}">同步历史</a></div></div>`),
   })
 }
 

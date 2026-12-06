@@ -1,6 +1,18 @@
 /** 安全SSR原语；content/html仅接收服务端构造的片段，动态文案统一转义。 */
 import { escapeHtml } from './html'
 import type { Page } from '../services/workspace'
+import type { LivePagination } from '../integrations/cf/pagination'
+import type { LiveResult, LiveFailureKind } from '../services/live-read'
+
+export const LIVE_FAILURE_MESSAGES: Readonly<Record<LiveFailureKind, string>> = Object.freeze({
+  unauthorized: '认证失败', missing_scope: '操作被拒绝，具体原因未确定', rate_limited: '请求限流',
+  timeout: '读取超时', network: '网络失败', validation: '响应校验失败', upstream: '上游服务失败',
+})
+
+/** 失败不是空集合；仅展示固定分类与本次查询时间。 */
+export function liveReadNote(result: LiveResult<unknown>): string {
+  return `<p class="${result.status === 'ok' ? 'hint' : 'error'}">实时读取${result.status === 'error' ? ` · 读取失败：${LIVE_FAILURE_MESSAGES[result.error.kind]} · 数量未知` : ' · 本次查询成功'} · ${escapeHtml(result.queriedAt)}</p>`
+}
 
 export function icon(name: string): string {
   const paths: Record<string, string> = {
@@ -37,4 +49,11 @@ export function pagination(page: Page<unknown>, url: (page: number) => string): 
   return `<nav class="pagination" aria-label="分页"><span>第 ${page.page} / ${Math.max(1, Math.ceil(page.total / page.pageSize))} 页 · 共 ${page.total} 条</span>
     ${page.page > 1 ? `<a class="btn" href="${escapeHtml(url(page.page - 1))}">上一页</a>` : ''}
     ${page.page * page.pageSize < page.total ? `<a class="btn" href="${escapeHtml(url(page.page + 1))}">下一页</a>` : ''}</nav>`
+}
+
+export function livePagination(page: LivePagination, url: (page: number) => string): string {
+  return `<nav class="pagination" aria-label="分页"><span>第 ${page.page} 页${page.total === null ? ' · 总数未知' : ` · 共 ${page.total} 条`}</span>
+    ${page.outOfRange ? `<span>此页无结果或数据已变更</span><a class="btn" href="${escapeHtml(url(1))}">回首页</a>` : ''}
+    ${page.page > 1 && !page.outOfRange ? `<a class="btn" href="${escapeHtml(url(page.page - 1))}">上一页</a>` : ''}
+    ${page.nextPage === null ? '' : `<a class="btn" href="${escapeHtml(url(page.nextPage))}">下一页</a>`}</nav>`
 }

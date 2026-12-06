@@ -19,6 +19,7 @@
  * - 模板默认转义：zone 名里的 `<script>` 在 HTML 里被转义。
  * - 任何响应体都不含 Token 明文/密文/nonce/secret（A1）。
  */
+import { LEGACY_SYNC_MODULES, legacySyncDeps } from '../helpers/legacy-sync'
 import { describe, it, expect, beforeEach, afterEach, vi, inject } from 'vitest'
 import { SELF, env, applyD1Migrations } from 'cloudflare:test'
 import { exec, query } from '../../src/db/client'
@@ -165,6 +166,7 @@ const FORBIDDEN_IN_BODY: string[] = [PLAINTEXT, PASSWORD, TOKEN_PASSPHRASE]
 beforeEach(async () => {
   vi.restoreAllMocks()
   fetchMock.mockClear()
+  nextDetailResponse = () => jsonResponse({ success: true, result: { id: 'zone_a', name: 'a.example.com', account: { id: CF_ACCT_A }, status: 'active', paused: false } })
   vi.stubGlobal('fetch', fetchMock)
 
   await applyD1Migrations(env.DB, migrations)
@@ -302,7 +304,7 @@ describe('zone manifest：声明与注册（spec §8、C5）', () => {
       'POST /:id/delete',
       'POST /sync',
     ])
-    expect(typeof MODULE_REGISTRY.find(m => m.manifest.id === 'zone')?.createSync).toBe('function')
+    expect(MODULE_REGISTRY.find(m => m.manifest.id === 'zone')?.createSync).toBeUndefined()
     expect(zoneManifest.auditEvents).toContain('zone.create')
   })
 
@@ -312,14 +314,14 @@ describe('zone manifest：声明与注册（spec §8、C5）', () => {
   })
 })
 
-describe('GET /zones：跨账号只读 D1（spec §10）', () => {
-  it('跨账号返回全部 zone，一次 CF 都不打', async () => {
+describe('GET /zones：显式账号实时读取', () => {
+  it('无账号展示选择入口，不读跨账号资源、不发CF', async () => {
     const res = await get('/zones', { auth: true })
     expect(res.status).toBe(200)
     const body = await res.text()
-    expect(body).toContain('a.example.com')
-    expect(body).toContain('b.example.com')
-    // 页面永不实时打 CF API。
+    expect(body).toContain('请选择账号')
+    expect(body).not.toContain('a.example.com')
+    expect(body).not.toContain('b.example.com')
     expect(fetchMock).toHaveBeenCalledTimes(0)
   })
 
@@ -334,7 +336,8 @@ describe('GET /zones：跨账号只读 D1（spec §10）', () => {
       'active',
       0,
     )
-    const body = await (await get('/zones', { auth: true })).text()
+    nextCfResponse = () => jsonResponse({ success: true, result: [{ id: 'zone_xss', name: '<script>alert(1)</script>', account: { id: CF_ACCT_A }, paused: false }] })
+    const body = await (await get(`/zones?account=${ACCT_A}`, { auth: true })).text()
     expect(body).not.toContain('<script>alert(1)</script>')
     expect(body).toContain('&lt;script&gt;')
   })
@@ -366,11 +369,11 @@ describe('POST /zones：建 zone 走 MutationService（spec §9、A3）', () => 
     expect(await zoneRows()).toHaveLength(2)
   })
 
-  it('成功 → 存 CF 分配的 NS 并返回给页面，变更与审计同事务', async () => {
+  it('成功 → 实时列表显示 CF 分配的 NS，仅审计落地、不改旧资源', async () => {
     nextCfResponse = () =>
       jsonResponse({
         success: true,
-        result: { id: 'zone_new', name: 'new.example.com', status: 'pending', name_servers: ['ns1.new.net', 'ns2.new.net'] },
+        result: { id: 'zone_new', name: 'new.example.com', status: 'pending', account: { id: CF_ACCT_A }, name_servers: ['ns1.new.net', 'ns2.new.net'] },
       })
     createForm = await confirmToken('new.example.com')
 
@@ -380,6 +383,7 @@ describe('POST /zones：建 zone 走 MutationService（spec §9、A3）', () => 
     )
     expect(res.status).toBe(302)
     expect(res.headers.get('location')).toBe(`/zones?account=${ACCT_A}`)
+    nextCfResponse = () => jsonResponse({ success: true, result: [{ id: 'zone_new', name: 'new.example.com', status: 'pending', account: { id: CF_ACCT_A }, name_servers: ['ns1.new.net', 'ns2.new.net'] }] })
     const body = await (await get(res.headers.get('location')!, { auth: true })).text()
     // 成功后进入实际账号列表，仍验证完整页面与分配的NS。
     expect(body).toContain('<!doctype html>')
@@ -389,10 +393,8 @@ describe('POST /zones：建 zone 走 MutationService（spec §9、A3）', () => 
     expect(body).toContain('ns2.new.net')
 
     const rows = await zoneRows()
-    expect(rows).toHaveLength(3)
-    const created = rows.find((r) => r.zone_id === 'zone_new')
-    expect(created?.assigned_ns).toContain('ns1.new.net')
-    expect(created?.status).toBe('pending')
+    expect(rows).toHaveLength(2)
+    expect(rows.find((r) => r.zone_id === 'zone_new')).toBeUndefined()
 
     const audit = await auditRows()
     expect(audit.map((a) => a.action)).toContain('zone.create')
@@ -405,7 +407,7 @@ describe('POST /zones：建 zone 走 MutationService（spec §9、A3）', () => 
     nextCfResponse = () =>
       jsonResponse({
         success: true,
-        result: { id: 'zone_jti', name: 'jti.example.com', status: 'pending', name_servers: [] },
+        result: { id: 'zone_jti', name: 'jti.example.com', status: 'pending', account: { id: CF_ACCT_A }, name_servers: [] },
       })
     createForm = await confirmToken('jti.example.com')
     await postWithFormCookie(
@@ -438,7 +440,7 @@ describe('POST /zones：建 zone 走 MutationService（spec §9、A3）', () => 
     expect(failed[0]!.jti).toBe(sessions[0]!.jti)
   })
 
-  it('CF 报缺权限（403/9109）→ 记账到 accounts 并提示，不写 zones', async () => {
+  it('CF 报权限拒绝 → 保存本次写证据，不推断Token全部权限或写旧资源', async () => {
     nextCfResponse = () => jsonResponse({ success: false, errors: [{ code: 9109 }] }, 403)
     createForm = await confirmToken('new.example.com')
 
@@ -450,11 +452,12 @@ describe('POST /zones：建 zone 走 MutationService（spec §9、A3）', () => 
     expect(body).toContain('Zone:Write')
     expect(await zoneRows()).toHaveLength(2)
     const acct = await accountRow(ACCT_A)
-    expect(acct?.scopes).toContain('missing:Zone:Write')
+    expect(acct?.scopes).toBeNull()
     expect(acct?.scopes_probed_at).toBeNull()
+    expect(await query(env.DB, "SELECT operation, result FROM operation_state WHERE operation='write' AND account_id=?", ACCT_A)).toEqual([{ operation: 'write', result: 'failed' }])
   })
 
-  it('建 zone 成功 → 清除该账号的 missing 标记（spec §8 首次成功即清除）', async () => {
+  it('建 Zone 成功只记录本次写证据，不覆盖旧探测或缓存版本', async () => {
     // 预置"缺权限"标记，模拟之前 403 过、现在 Token 修好了。
     await exec(
       env.DB,
@@ -464,7 +467,7 @@ describe('POST /zones：建 zone 走 MutationService（spec §9、A3）', () => 
       ACCT_A,
     )
     nextCfResponse = () =>
-      jsonResponse({ success: true, result: { id: 'zone_new', name: 'new.example.com', status: 'pending', name_servers: ['ns1.new.net'] } })
+      jsonResponse({ success: true, result: { id: 'zone_new', name: 'new.example.com', status: 'pending', account: { id: CF_ACCT_A }, name_servers: ['ns1.new.net'] } })
     createForm = await confirmToken('new.example.com')
     const res = await postWithFormCookie(
       '/zones',
@@ -472,13 +475,14 @@ describe('POST /zones：建 zone 走 MutationService（spec §9、A3）', () => 
     )
     expect(res.status).toBe(302)
     expect(res.headers.get('location')).toBe(`/zones?account=${ACCT_A}`)
-    expect(await getCacheVersion(env.DB, { target: 'zone', accountId: ACCT_A })).toBe(1)
+    expect(await getCacheVersion(env.DB, { target: 'zone', accountId: ACCT_A })).toBe(0)
     const acct = await accountRow(ACCT_A)
-    expect(acct?.scopes).toBeNull()
+    expect(acct?.scopes).toBe('missing:Zone:Write')
     expect(acct?.scopes_probed_at).not.toBeNull()
+    expect(await query(env.DB, "SELECT operation, result FROM operation_state WHERE operation='write' AND account_id=?", ACCT_A)).toEqual([{ operation: 'write', result: 'ok' }])
   })
 
-  it('A3：建 zone 成功时记账与变更一起落地（同事务，要么都写要么都不写）', async () => {
+  it('A3：真实写管线提交审计和操作状态，旧资源不改', async () => {
     // 真 D1 无法注入 batch 失败，故断言的是"成功路径下二者一致落地"——
     // 记账语句在 MutationOutcome.statements 里，与变更同 batch。
     await exec(
@@ -489,7 +493,7 @@ describe('POST /zones：建 zone 走 MutationService（spec §9、A3）', () => 
       ACCT_A,
     )
     nextCfResponse = () =>
-      jsonResponse({ success: true, result: { id: 'zone_new', name: 'new.example.com', status: 'pending', name_servers: ['ns1.new.net'] } })
+      jsonResponse({ success: true, result: { id: 'zone_new', name: 'new.example.com', status: 'pending', account: { id: CF_ACCT_A }, name_servers: ['ns1.new.net'] } })
     createForm = await confirmToken('new.example.com')
     await postWithFormCookie(
       '/zones',
@@ -497,13 +501,14 @@ describe('POST /zones：建 zone 走 MutationService（spec §9、A3）', () => 
     )
     const acct = await accountRow(ACCT_A)
     const zones = await zoneRows()
-    expect(zones.map((z) => z.zone_id)).toContain('zone_new')
-    expect(acct?.scopes).toBeNull()
+    expect(zones.map((z) => z.zone_id)).not.toContain('zone_new')
+    expect(acct?.scopes).toBe('missing:Zone:Write')
+    expect(await query(env.DB, "SELECT action, result FROM audit WHERE action='zone.create'")).toEqual([{ action: 'zone.create', result: 'ok' }])
   })
 
   it('响应体不含 Token 明文/密文/nonce/secret（A1）', async () => {
     nextCfResponse = () =>
-      jsonResponse({ success: true, result: { id: 'zone_new', name: 'new.example.com', status: 'pending', name_servers: ['ns1.new.net'] } })
+      jsonResponse({ success: true, result: { id: 'zone_new', name: 'new.example.com', status: 'pending', account: { id: CF_ACCT_A }, name_servers: ['ns1.new.net'] } })
     createForm = await confirmToken('new.example.com')
     const res = await postWithFormCookie(
       '/zones',
@@ -528,7 +533,7 @@ describe('POST /zones：建 zone 走 MutationService（spec §9、A3）', () => 
 
   it('建 Zone 不拿 D1 行 id 当账号（CF 路径 /zones 无账号段，Task 15 回归）', async () => {
     nextCfResponse = () =>
-      jsonResponse({ success: true, result: { id: 'zone_new', name: 'new.example.com', status: 'pending', name_servers: [] } })
+      jsonResponse({ success: true, result: { id: 'zone_new', name: 'new.example.com', status: 'pending', account: { id: CF_ACCT_A }, name_servers: [] } })
     createForm = await confirmToken('new.example.com')
     await postWithFormCookie(
       '/zones',
@@ -556,26 +561,27 @@ describe('POST /zones/:id/pause 与 /delete：改与删（spec §2、§9）', ()
     expect((await zoneRows()).find((r) => r.zone_id === 'zone_a')?.status).toBe('active')
   })
 
-  it('暂停成功保持生命周期 status，只修改 paused，并记审计', async () => {
-    nextCfResponse = () => jsonResponse({ success: true, result: { id: 'zone_a', name: 'a.example.com', status: 'active', paused: true } })
+  it('暂停成功保留历史生命周期及暂停状态，仅记实际写审计', async () => {
+    nextCfResponse = () => jsonResponse({ success: true, result: { id: 'zone_a', name: 'a.example.com', status: 'active', account: { id: CF_ACCT_A }, paused: true } })
     // 关键：用**行表单里实际渲染的** token（不是建表单的），复现真实 UI 路径。
     createForm = await rowConfirm('a.example.com')
     const res = await postWithFormCookie(
       '/zones/zone_a/pause',
       new URLSearchParams({ account: ACCT_A, confirm_token: createForm.token }),
     )
-    expect(res.status).toBe(200)
+    expect(res.status).toBe(302)
+    expect(res.headers.get('location')).toBe(`/zones?account=${ACCT_A}`)
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain('/zones/zone_a')
     expect((await zoneRows()).find((r) => r.zone_id === 'zone_a')?.status).toBe('active')
     const paused = await query<{ paused: number }>(env.DB, 'SELECT paused FROM zones WHERE zone_id = ?', 'zone_a')
-    expect(paused[0]?.paused).toBe(1)
+    expect(paused[0]?.paused).toBeNull()
     expect((await auditRows()).map((a) => a.action)).toContain('zone.pause')
   })
 
   it('暂停/删除不把 D1 行 id 拼进 CF 路径（zone 路径无账号段，Task 15 回归）', async () => {
     // zone_a 属于账号 A（zones.account_id = 行 id）。暂停/删除的 CF 路径是
     // `/zones/<zoneId>`——账号由 Token 决定，路径里没有账号段；关键是别把行 id 拼进去。
-    nextCfResponse = () => jsonResponse({ success: true, result: { id: 'zone_a', name: 'a.example.com', status: 'active', paused: true } })
+    nextCfResponse = () => jsonResponse({ success: true, result: { id: 'zone_a', name: 'a.example.com', status: 'active', account: { id: CF_ACCT_A }, paused: true } })
     createForm = await rowConfirm('a.example.com')
     await postWithFormCookie(
       '/zones/zone_a/pause',
@@ -595,8 +601,8 @@ describe('POST /zones/:id/pause 与 /delete：改与删（spec §2、§9）', ()
     )
     expect(String(fetchMock.mock.calls[0]![0])).toBe(`${CF_API_BASE}/zones/zone_a`)
     expect(String(fetchMock.mock.calls[0]![0])).not.toContain(ROW_A)
-    // 删除按行 id 定位本地行：行真的消失了（不是"没匹配到所以没删"）。
-    expect((await zoneRows()).map((r) => r.zone_id)).not.toContain('zone_a')
+    // 官方DELETE成功，历史本地资源保持不变。
+    expect((await zoneRows()).map((r) => r.zone_id)).toContain('zone_a')
   })
 
   it('删除缺二次确认 → 拒绝，CF 调用 0 次、zone 仍在', async () => {
@@ -606,15 +612,16 @@ describe('POST /zones/:id/pause 与 /delete：改与删（spec §2、§9）', ()
     expect(await zoneRows()).toHaveLength(2)
   })
 
-  it('删除成功（提交行表单里渲染的 token）→ CF DELETE 后本地行消失，并记审计', async () => {
+  it('删除实际行表单确认通过后CF DELETE，历史本地行保留并记审计', async () => {
     nextCfResponse = () => jsonResponse({ success: true, result: { id: 'zone_a' } })
     createForm = await rowConfirm('a.example.com')
     const res = await postWithFormCookie(
       '/zones/zone_a/delete',
       new URLSearchParams({ account: ACCT_A, confirm_token: createForm.token, confirm_name: 'a.example.com' }),
     )
-    expect(res.status).toBe(200)
-    expect((await zoneRows()).map((r) => r.zone_id)).not.toContain('zone_a')
+    expect(res.status).toBe(302)
+    expect(res.headers.get('location')).toBe(`/zones?account=${ACCT_A}`)
+    expect((await zoneRows()).map((r) => r.zone_id)).toContain('zone_a')
     expect((await auditRows()).map((a) => a.action)).toContain('zone.delete')
   })
 
@@ -637,7 +644,7 @@ describe('Zone 资源身份边界', () => {
     nextCfResponse = () => jsonResponse({ success: true, result })
     createForm = await rowConfirm('a.example.com')
     await postWithFormCookie(`/zones/zone_a/${action}`, new URLSearchParams({ account: ACCT_A, confirm_token: createForm.token, confirm_name: 'a.example.com' }))
-    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
     expect(await query(env.DB, 'SELECT * FROM zones')).toEqual(before)
     expect((await auditRows()).filter(row => row.result === 'ok')).toHaveLength(0)
   })
@@ -651,17 +658,20 @@ describe('Zone 资源身份边界', () => {
     expect(await zoneRows()).toHaveLength(2)
     expect((await auditRows()).filter(row => row.result === 'ok')).toHaveLength(0)
   })
-  it('重复 zoneId 只删除表单提交的账号行', async () => {
+  it('重复旧 zoneId 不影响官方账号目标，成功后两个历史行均保留', async () => {
     await exec(env.DB, 'INSERT INTO zones (account_id, zone_id, name, status) VALUES (?, ?, ?, ?)', ACCT_B, 'zone_a', 'duplicate.example.com', 'active')
     nextCfResponse = () => jsonResponse({ success: true, result: { id: 'zone_a' } })
-    createForm = await rowConfirm('duplicate.example.com')
-    await postWithFormCookie('/zones/zone_a/delete', new URLSearchParams({ account: ACCT_B, confirm_token: createForm.token, confirm_name: 'duplicate.example.com' }))
+    nextDetailResponse = () => jsonResponse({ success: true, result: { id: 'zone_a', name: 'duplicate.example.com', account: { id: CF_ACCT_B }, paused: false } })
     const rows = (await zoneRows()).filter(row => row.zone_id === 'zone_a')
-    expect(rows).toHaveLength(1)
-    expect(rows[0]?.account_id).toBe(ACCT_A)
+    createForm = await rowConfirm('duplicate.example.com')
+    const result = await postWithFormCookie('/zones/zone_a/delete', new URLSearchParams({ account: ACCT_B, confirm_token: createForm.token, confirm_name: 'duplicate.example.com' }))
+    expect(result.status).toBe(302)
+    expect((await zoneRows()).filter(row => row.zone_id === 'zone_a')).toEqual(rows)
+    expect((await auditRows()).find(row => row.action === 'zone.delete')?.account).toBe(ACCT_B)
   })
-  it('行表单实际携带账号；旧 paused 状态仍可展示', async () => {
-    const res = await get('/zones', { auth: true })
+  it('行表单携带账号，暂停状态来自本次官方响应', async () => {
+    nextCfResponse = () => jsonResponse({ success: true, result: [{ id: 'zone_a', name: 'a.example.com', account: { id: CF_ACCT_A }, paused: true }] })
+    const res = await get(`/zones?account=${ACCT_A}`, { auth: true })
     const html = await res.text()
     const row = /<tr>[\s\S]*?a\.example\.com[\s\S]*?<\/tr>/.exec(html)?.[0] ?? ''
     expect(row).toContain(`name="account" value="${ACCT_A}"`)
@@ -736,13 +746,13 @@ describe('syncZones：同步任务（spec §8、§10）', () => {
     expect((await zoneRows()).find((r) => r.zone_id === 'zone_a')?.synced_at).toBe(before)
   })
 
-  it('限流状态从 D1 显示到页面，不触发额外 CF 请求', async () => {
+  it('本次读取限流不被旧同步状态掩盖', async () => {
     nextCfResponse = () => jsonResponse({ success: false, errors: [] }, 429)
     expect((await syncAccount(ACCT_A)).status).toBe('partial')
     fetchMock.mockClear()
-    const res = await get('/zones', { auth: true })
-    expect(await res.text()).toContain('读取：请求限流')
-    expect(fetchMock).not.toHaveBeenCalled()
+    const res = await get(`/zones?account=${ACCT_A}`, { auth: true })
+    expect(await res.text()).toContain('读取失败：请求限流')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
   it('已标记写权限失败后，读成功不清除写失败', async () => {
@@ -754,9 +764,9 @@ describe('syncZones：同步任务（spec §8、§10）', () => {
     expect(acct?.scopes_probed_at).not.toBeNull()
   })
 
-  it('已注册进 manifest，Cron 派发能扫到（taskId 与 sync_runs.task 对应）', () => {
+  it('历史taskId保留，生产Cron不再登记资源工厂', () => {
     expect(ZONE_SYNC_TASK_ID).toBe('syncZones')
-    expect(typeof MODULE_REGISTRY.find(m => m.manifest.id === 'zone')?.createSync).toBe('function')
+    expect(MODULE_REGISTRY.find(m => m.manifest.id === 'zone')?.createSync).toBeUndefined()
   })
 
   it('预算耗尽：runner 传 Budget，工作项 consume(1)，耗尽即 partial 留游标', async () => {
@@ -793,7 +803,7 @@ describe('syncZones：同步任务（spec §8、§10）', () => {
       new Date().toISOString(),
     )
     const { runScheduled } = await import('../../src/index')
-    await runScheduled({ ...env, D1_QUERY_BUDGET: '100' }, fakeCtx())
+    await runScheduled({ ...env, D1_QUERY_BUDGET: '100' }, fakeCtx(), LEGACY_SYNC_MODULES)
     const rows = await query<{ id: string; status: string }>(
       env.DB,
       'SELECT id, status FROM sync_runs WHERE id = ?',
@@ -818,7 +828,7 @@ describe('syncZones：同步任务（spec §8、§10）', () => {
       new Date().toISOString(),
     )
     const { runScheduled } = await import('../../src/index')
-    await runScheduled({ ...env, D1_QUERY_BUDGET: '100' }, fakeCtx())
+    await runScheduled({ ...env, D1_QUERY_BUDGET: '100' }, fakeCtx(), LEGACY_SYNC_MODULES)
     const rows = await query<{ id: string; status: string }>(
       env.DB,
       'SELECT id, status FROM sync_runs WHERE id = ?',
@@ -828,7 +838,7 @@ describe('syncZones：同步任务（spec §8、§10）', () => {
   })
 })
 
-describe('POST /zones/sync：手动同步（spec §10.1）', () => {
+describe('Zone停用入口鉴权与显式历史调度服务', () => {
   it('未登录 → 302 /login', async () => {
     const res = await post('/zones/sync', new URLSearchParams(), false)
     expect(res.status).toBe(302)
@@ -837,9 +847,8 @@ describe('POST /zones/sync：手动同步（spec §10.1）', () => {
 
   it('已登录 → 已排队，后台任务跑完落 ok 审计行并释放锁', async () => {
     nextCfResponse = () => jsonResponse({ success: true, result: [] })
-    const res = await post('/zones/sync', new URLSearchParams())
-    expect(res.status).toBe(200)
-    expect(await res.text()).toContain('已排队')
+    const state = await legacySyncDeps(env.DB, await getEncKey(env.DB, TOKEN_PASSPHRASE), 'zone').scheduleSync(fakeCtx())
+    expect(state).toBe('queued')
     // 同步在 waitUntil 里跑：等审计行落 ok。
     const runId = await waitFor(async () => {
       const rows = await query<{ id: string; status: string }>(
@@ -870,9 +879,8 @@ describe('POST /zones/sync：手动同步（spec §10.1）', () => {
       }),
     )
 
-    const res = await post('/zones/sync', new URLSearchParams())
-    expect(res.status).toBe(200)
-    expect(await res.text()).toContain('已排队')
+    const state = await legacySyncDeps(env.DB, await getEncKey(env.DB, TOKEN_PASSPHRASE), 'zone').scheduleSync(fakeCtx())
+    expect(state).toBe('queued')
 
     // 响应已解析，但同步工作仍被闸门挡着：审计行停在 running，CF 一次都没返回。
     const runId = await waitFor(async () => {
@@ -911,8 +919,8 @@ describe('POST /zones/sync：手动同步（spec §10.1）', () => {
         throw new Error('cf unreachable')
       }),
     )
-    const res = await post('/zones/sync', new URLSearchParams())
-    expect(await res.text()).toContain('已排队')
+    const state = await legacySyncDeps(env.DB, await getEncKey(env.DB, TOKEN_PASSPHRASE), 'zone').scheduleSync(fakeCtx())
+    expect(state).toBe('queued')
     await waitFor(async () => {
       const rows = await query<{ status: string }>(
         env.DB,
@@ -933,11 +941,8 @@ describe('POST /zones/sync：手动同步（spec §10.1）', () => {
       'other-owner',
       Math.floor(Date.now() / 1000) + 900,
     )
-    const res = await post('/zones/sync', new URLSearchParams())
-    expect(res.status).toBe(200)
-    const body = await res.text()
-    expect(body).toContain('同步进行中')
-    expect(body).not.toContain('已排队')
+    const state = await legacySyncDeps(env.DB, await getEncKey(env.DB, TOKEN_PASSPHRASE), 'zone').scheduleSync(fakeCtx())
+    expect(state).toBe('busy')
     // 锁仍在（busy 路径不覆盖别人的锁），没多出审计行，一次 CF 都不打。
     const runs = await query<{ id: string; task: string }>(
       env.DB,
@@ -959,7 +964,9 @@ describe('POST /zones/sync：手动同步（spec §10.1）', () => {
 /** 下一次 CF 响应的构造器；缺省返回一个空列表。 */
 let nextCfResponse: () => Response = () => jsonResponse({ success: true, result: [] })
 
-const fetchMock = vi.fn(async (_input: RequestInfo | URL) => nextCfResponse())
+let nextDetailResponse = () => jsonResponse({ success: true, result: { id: 'zone_a', name: 'a.example.com', account: { id: CF_ACCT_A }, status: 'active', paused: false } })
+const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) =>
+  (init?.method ?? 'GET') === 'GET' && new URL(String(input)).pathname.startsWith('/client/v4/zones/') ? nextDetailResponse() : nextCfResponse())
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
@@ -991,7 +998,11 @@ async function confirmToken(_name: string): Promise<{ token: string; cookie: str
 async function rowConfirm(
   zoneName: string,
 ): Promise<{ token: string; cookie: string }> {
-  const res = await get('/zones', { auth: true })
+  const owner = zoneName === 'duplicate.example.com' ? ACCT_B : ACCT_A
+  const saved = nextCfResponse
+  nextCfResponse = () => jsonResponse({ success: true, result: [{ id: 'zone_a', name: zoneName, account: { id: owner === ACCT_A ? CF_ACCT_A : CF_ACCT_B }, paused: false, status: 'active' }] })
+  let res: Response
+  try { res = await get(`/zones?account=${owner}`, { auth: true }) } finally { nextCfResponse = saved; fetchMock.mockClear() }
   const html = await res.text()
   const rowHtml = html.split('<tr>').find((chunk) => chunk.includes(zoneName)) ?? ''
   const match = /name="confirm_token" value="([^"]+)"/.exec(rowHtml)

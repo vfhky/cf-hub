@@ -2,10 +2,10 @@
 import { name as APP_NAME } from '../../package.json'
 import { escapeHtml } from './html'
 import { icon } from './components'
-import { buildNavigation, type NavigationItem } from './navigation'
+import { buildNavigation, buildNavigationGroups, type NavigationItem } from './navigation'
 import type { AccountOption } from '../services/cache-types'
 
-export interface WorkspaceContext { accounts: AccountOption[]; accountId?: string; confirmToken: string; navigation: NavigationItem[] }
+export interface WorkspaceContext { accounts: AccountOption[]; accountId?: string; confirmToken: string; navigation: NavigationItem[]; navigationGroups?: Readonly<Record<string, string>> }
 export interface Breadcrumb { label: string; href?: string }
 function localHref(value: string): string {
   if (!/^\/(?!\/)[^\\\u0000- \u007f]*$/.test(value)) throw new Error('必须是本地路径')
@@ -32,7 +32,8 @@ export function publicPage(title: string, content: string): string {
 export function workspacePage(options: { context: WorkspaceContext; title: string; breadcrumbs: Breadcrumb[]; content: string;
   activePath?: string; lede?: string; noticeHtml?: string; actionsHtml?: string; documentTitle?: string }): string {
   const { context, title, content } = options
-  const activePath = options.activePath ?? '/dashboard'
+  const modulePath = options.activePath ?? '/dashboard'
+  const activePath = context.navigationGroups?.[modulePath] ?? modulePath
   const nav = context.navigation.map(item => `<a href="${escapeHtml(resourceUrl(item.prefix, context))}"${item.prefix === activePath ? ' aria-current="page"' : ''}>${icon(item.icon)}<span>${escapeHtml(item.label)}</span></a>`).join('')
   const accounts = context.accounts.map(account => `<option value="${escapeHtml(account.id)}"${account.id === context.accountId ? ' selected' : ''}>${escapeHtml(account.name)}</option>`).join('')
   const crumbs = options.breadcrumbs.map(crumb => `<li>${crumb.href === undefined ? escapeHtml(crumb.label)
@@ -40,7 +41,7 @@ export function workspacePage(options: { context: WorkspaceContext; title: strin
   return pageDocument(title, `<a class="skip-link" href="#main-content">跳到正文</a><div class="workspace">
 <details class="workspace-sidebar" open><summary>导航菜单</summary><div class="sidebar-content">
 <a class="brand" href="/dashboard"><span class="mark" aria-hidden="true"></span><span class="brand-name">${escapeHtml(APP_NAME)}</span></a>
-<p class="sidebar-caption">账号工作台</p><nav aria-label="主导航">${nav}</nav><p class="sidebar-foot">本地缓存 · 安全操作</p></div></details>
+<p class="sidebar-caption">账号工作台</p><nav aria-label="主导航">${nav}</nav><p class="sidebar-foot">实时资源 · 安全操作</p></div></details>
 <div class="workspace-main"><header class="workspace-topbar">
 <form id="account-context" method="get" action="${escapeHtml(resourceUrl(activePath, {}))}"><label for="context-account">当前账号</label>
 <select id="context-account" name="account" data-account-switch><option value="">全部账号</option>${accounts}</select><button class="btn btn-sm" type="submit">切换</button></form>
@@ -51,5 +52,5 @@ export function workspacePage(options: { context: WorkspaceContext; title: strin
 ${options.noticeHtml === undefined ? '' : `<div class="operation-notice" role="status">${options.noticeHtml}</div>`}${content}</main></div></div>`, 'workspace-body', options.documentTitle)
 }
 export function basicWorkspaceContext(accounts: AccountOption[], confirmToken: string, accountId?: string): WorkspaceContext {
-  return { accounts, confirmToken, accountId, navigation: buildNavigation() }
+  return { accounts, confirmToken, accountId, navigation: buildNavigation(), navigationGroups: buildNavigationGroups() }
 }

@@ -1,26 +1,10 @@
-/**
- * 端到端冒烟（plan Task 15）：登录 → dashboard → 手动同步 → `sync_runs` 状态可见。
- *
- * 与模块测试的分工：模块测试逐个盯单条不变量（二次确认、C2、预算…），本文件只盯
- * **整条链路是否真的通**——真 workerd、真 D1（`env.DB`，与 Worker 同 isolate）、
- * 真会话 Cookie、真 `ctx.waitUntil()` 后台任务。CF 出口用 `vi.stubGlobal('fetch')`
- * 替身：测试必须离线可跑（CI 无 CF 凭据），但替身之外的一切都是生产路径。
- *
- * 前置：本文件在 `default` project 下跑（无 secret），故 `beforeEach` 自己把 4 个
- * **确定性假 secret** 注入 `env`（与 zone.test.ts 同法），并用 `hashPassword` 现算
- * 密码 hash——登录走的是真实 PBKDF2 校验，不是"绕过登录直接塞 Cookie"。
- *
- * 核心断言：
- * - 未登录访问受保护页 → 302 `/login`；正确凭据 → 302 + `__Host-` Cookie。
- * - 带 Cookie 访问 `/zones` 与 `/worker-domains` → 200，且一次 CF 都不打（页面只读 D1）。
- * - 手动同步 → 立即"已排队"，后台跑完在 `sync_runs` 落终态行（状态可见）、锁释放。
- * - 整条链路的响应体都不含 Token 明文/密文/nonce/secret（A1）。
- */
+/** 真会话、workerd与D1的资源冒烟；历史同步算法仅经显式测试能力运行。 */
 import { describe, it, expect, beforeEach, afterEach, vi, inject } from 'vitest'
 import { SELF, env, applyD1Migrations } from 'cloudflare:test'
 import { exec, query } from '../src/db/client'
 import { encryptToken } from '../src/crypto/token'
 import { getEncKey } from '../src/services/secrets'
+import { legacySyncDeps } from './helpers/legacy-sync'
 import { seedSetup, clearMeta } from './helpers/seed'
 import { CF_API_BASE } from '../src/integrations/cf/client'
 import type { TestMigration } from './global-setup'
@@ -206,15 +190,10 @@ function lastSyncAction(html: string): string {
   return last
 }
 
-/**
- * 点一次手动同步并等后台任务落终态，返回该 `sync_runs` 行。
- *
- * 断言的是"立即返回 + 后台真跑完"：响应先拿到（含"已排队"），再轮询终态行。
- */
+/** 显式历史调度先返回queued，再验证真实D1上的后台终态。 */
 async function runOneSync(path: string, taskId: string): Promise<SyncRunRow> {
-  const res = await post(path)
-  expect(res.status, path).toBe(200)
-  expect(await res.text(), path).toContain('已排队')
+  const deps = legacySyncDeps(env.DB, await getEncKey(env.DB, TOKEN_PASSPHRASE), path.startsWith('/zones') ? 'zone' : 'workers-domain')
+  expect(await deps.scheduleSync({ waitUntil() {} })).toBe('queued')
 
   return waitFor(async () => {
     const rows = await runRows()
@@ -222,7 +201,7 @@ async function runOneSync(path: string, taskId: string): Promise<SyncRunRow> {
   })
 }
 
-describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可见', () => {
+describe('冒烟：登录、实时资源与显式历史算法', () => {
   it('未登录访问受保护页 → 302 /login；正确凭据登录 → 302 + __Host- Cookie', async () => {
     const anon = await SELF.fetch('https://cf-hub.test/zones', { redirect: 'manual' })
     expect(anon.status).toBe(302)
@@ -307,33 +286,28 @@ describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可
       const page = await get(path)
       expect(page.status, path).toBe(200)
       const body = await page.text()
-      expect(body, path).toContain('还没有匹配的')
+      expect(body, path).toContain(path === '/zones' ? '请选择账号' : '请先选择账号')
       for (const needle of FORBIDDEN_IN_BODY) {
         expect(body.includes(needle), `${path} body 不得包含 ${needle}`).toBe(false)
       }
     }
-    // 页面永不实时打 CF API（spec §10）。
+    // 未选择账号的资源入口不打CF。
     expect(fetchMock).toHaveBeenCalledTimes(0)
   })
 
-  it('手动同步 → 立即"已排队"，后台跑完 sync_runs 落 ok 终态、锁释放、状态可见', async () => {
+  it('显式历史调度先queued，后台终态和锁释放可见', async () => {
     nextCfResponse = () => jsonResponse({ success: true, result: [] })
     await loginAndGetCookie()
 
-    // 从页面里读同步表单的 action（真实用户路径），而不是硬编码路径。
-    // 两个模块的区块同在一页：第一个 `/sync` 表单是 Zone，最后一个是本模块。
-    const zonePage = await (await get('/zones')).text()
-    const domainPage = await (await get('/worker-domains')).text()
-
-    // 先点 Zone 同步并等它落终态：全局锁是**全局**的，两个任务串行，故不并发点。
-    const zoneRun = await runOneSync(syncAction(zonePage), 'syncZones')
+    // 历史算法测试显式启用工厂，不经已退役的生产POST。
+    const zoneRun = await runOneSync('/zones/sync', 'syncZones')
     expect(zoneRun.status).toBe('ok')
     expect(zoneRun.started_at).not.toBeNull()
     expect(zoneRun.finished_at).not.toBeNull()
     expect(await lockRows()).toHaveLength(0)
 
     // 再点自定义域同步。
-    const domainRun = await runOneSync(lastSyncAction(domainPage), 'syncWorkerDomains')
+    const domainRun = await runOneSync('/worker-domains/sync', 'syncWorkerDomains')
     expect(domainRun.status).toBe('ok')
     expect(await lockRows()).toHaveLength(0)
 
@@ -344,7 +318,7 @@ describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可
   }, 20_000)
 
   it('同步把 CF 返回的数据落进 D1，且 CF 路径用 cf_account_id（不是行 id）', async () => {
-    // 同步的**数据面**：CF 返回什么，D1 就存什么，页面就读到什么。
+    // 历史数据面仍按本地账号身份保存，资源页面另行实时读取。
     // 同时盯住 Task 15 的缺陷：路径里的账号段必须是 cf_account_id。
     nextCfResponse = () =>
       jsonResponse({
@@ -354,13 +328,14 @@ describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可
             id: 'zone_smoke',
             name: 'smoke.example.com',
             status: 'active',
+            account: { id: CF_ACCOUNT_ID },
             name_servers: ['ns1.smoke.net', 'ns2.smoke.net'],
           },
         ],
       })
     await loginAndGetCookie()
 
-    const zoneRun = await runOneSync(syncAction(await (await get('/zones')).text()), 'syncZones')
+    const zoneRun = await runOneSync('/zones/sync', 'syncZones')
     expect(zoneRun.status).toBe('ok')
 
     // 路径用的是 cf_account_id；行 id 一次都没出现在 CF 路径里。
@@ -379,14 +354,14 @@ describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可
     expect(zones[0]!.name).toBe('smoke.example.com')
     expect(zones[0]!.assigned_ns).toBe('ns1.smoke.net,ns2.smoke.net')
 
-    // 页面读 D1 就能看到它（页面永不实时打 CF）。
-    const page = await (await get('/zones')).text()
+    // 资源页面读取官方当前列表，不复用历史缓存。
+    const page = await (await get(`/zones?account=${ROW_ID}`)).text()
     expect(page).toContain('smoke.example.com')
-    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
   }, 20_000)
 
-  it('登录后落地页 /dashboard 是D1聚合总览，资源入口仍提供真实列表', async () => {
-    // 总览聚合缓存数量；资源明细由对应模块列表提供，GET都不实时打CF。
+  it('登录后落地页 /dashboard 先显示本地账号，资源入口提供实时列表', async () => {
+    // 首屏不查资源；资源明细由对应模块实时列表提供。
     nextCfResponse = () =>
       jsonResponse({
         success: true,
@@ -395,32 +370,30 @@ describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可
             id: 'zone_dash',
             name: 'dash-zone.example.com',
             status: 'active',
+            account: { id: CF_ACCOUNT_ID },
             name_servers: ['ns1.dash.net'],
           },
         ],
       })
     await loginAndGetCookie()
 
-    // 先同步一次，让 D1 里有 zone 数据（页面只读 D1）。
-    const zoneRun = await runOneSync(syncAction(await (await get('/zones')).text()), 'syncZones')
-    expect(zoneRun.status).toBe('ok')
-    fetchMock.mockClear()
+    // 播种旧副本，验证首屏不把历史数量当成本次读取。
+    await exec(env.DB, "INSERT INTO zones (account_id, zone_id, name, status) VALUES (?, 'old-zone', 'old.example.test', 'active')", ROW_ID)
 
     const res = await get('/dashboard')
     expect(res.status).toBe(200)
     const body = await res.text()
 
     expect(body).toContain('资源总览')
-    expect(body).toContain('<dt>Zone 缓存</dt><dd>1</dd>')
+    expect(body).toMatch(/<dt>Zone<\/dt><dd[^>]*>未查询<\/dd>/)
     expect(body).toContain('Workers 自定义域')
     expect(body).not.toContain('dash-zone.example.com')
     expect(body).not.toContain('新建自定义域')
-    const zoneList = await get('/zones')
-    expect(await zoneList.text()).toContain('dash-zone.example.com')
-    // 不再是 stub。
-    expect(body).not.toContain('<h1>dashboard</h1>')
-    // 页面永不实时打 CF（spec §10）。
     expect(fetchMock).toHaveBeenCalledTimes(0)
+    const zoneList = await get(`/zones?account=${ROW_ID}`)
+    expect(await zoneList.text()).toContain('dash-zone.example.com')
+    expect(body).not.toContain('<h1>dashboard</h1>')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
     // 敏感值一个都不回显（A1）。
     for (const needle of FORBIDDEN_IN_BODY) {
       expect(body.includes(needle), `/dashboard body 不得包含 ${needle}`).toBe(false)
@@ -428,8 +401,7 @@ describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可
   }, 20_000)
 
   it('建 Zone 写库按行 id（外键），不拿 cf_account_id 当 account_id', async () => {
-    nextCfResponse = () =>
-      jsonResponse({ success: true, result: { id: 'zone_new', name: 'new.example.com', status: 'pending', name_servers: [] } })
+    nextCfResponse = () => jsonResponse({ success: true, result: { id: 'zone_new', name: 'new.example.com', status: 'pending', account: { id: CF_ACCOUNT_ID }, name_servers: [] } })
     await loginAndGetCookie()
 
     const page = await get('/zones/new')
@@ -456,19 +428,13 @@ describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可
     })
     expect(res.status).toBe(302)
     expect(res.headers.get('location')).toBe(`/zones?account=${ROW_ID}`)
-    expect(await (await get(res.headers.get('location')!)).text()).toContain('new.example.com')
-
-    // zones.account_id 必须是行 id（外键指向 accounts.id）；写错成 cf_account_id
-    // 会撞外键约束（真 D1 会报 SQLITE_CONSTRAINT），这条断言直接盯住它。
-    const zones = await query<{ account_id: string; zone_id: string }>(
-      env.DB,
-      'SELECT account_id, zone_id FROM zones',
-    )
-    expect(zones).toHaveLength(1)
-    expect(zones[0]!.account_id).toBe(ROW_ID)
-    expect(zones[0]!.zone_id).toBe('zone_new')
-    // 建 Zone 的 CF 路径是 `/zones`，不含账号段，也不含行 id。
+    expect(await query(env.DB, "SELECT account FROM audit WHERE action='zone.create' AND result='ok'")).toEqual([{ account: ROW_ID }])
+    // 官方创建不写旧资源表；身份用于审计和Token AAD。
+    const zones = await query(env.DB, 'SELECT account_id, zone_id FROM zones')
+    expect(zones).toEqual([])
     expect(String(fetchMock.mock.calls[0]![0])).toBe(`${CF_API_BASE}/zones`)
+    nextCfResponse = () => jsonResponse({ success: true, result: [{ id: 'zone_new', name: 'new.example.com', account: { id: CF_ACCOUNT_ID } }] })
+    expect(await (await get(res.headers.get('location')!)).text()).toContain('new.example.com')
   })
 
   it('自定义域同步：CF 路径用 cf_account_id，数据落库按行 id（Task 15 缺陷回归）', async () => {
@@ -490,7 +456,7 @@ describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可
     await loginAndGetCookie()
 
     const domainRun = await runOneSync(
-      lastSyncAction(await (await get('/worker-domains')).text()),
+      '/worker-domains/sync',
       'syncWorkerDomains',
     )
     expect(domainRun.status).toBe('ok')
@@ -513,8 +479,9 @@ describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可
     expect(rows[0]!.domain).toBe('wd.smoke.example.com')
     expect(rows[0]!.worker_name).toBe('smoke-worker')
 
-    // 页面读 D1 就能看到它。
-    expect(await (await get('/worker-domains')).text()).toContain('wd.smoke.example.com')
+    // 页面重新读取官方当前列表，不依赖已完成的历史同步。
+    expect(await (await get(`/worker-domains?account=${ROW_ID}`)).text()).toContain('wd.smoke.example.com')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
   }, 20_000)
 
   it('后台网络失败 → sync_runs 落 partial 并保留恢复进度', async () => {
@@ -526,8 +493,8 @@ describe('冒烟：登录 → dashboard → 手动同步 → sync_runs 状态可
     )
     await loginAndGetCookie()
 
-    const res = await post('/zones/sync')
-    expect(await res.text()).toContain('已排队')
+    const deps = legacySyncDeps(env.DB, await getEncKey(env.DB, TOKEN_PASSPHRASE), 'zone')
+    expect(await deps.scheduleSync({ waitUntil() {} })).toBe('queued')
 
     const row = await waitFor(async () => {
       const rows = await runRows()
