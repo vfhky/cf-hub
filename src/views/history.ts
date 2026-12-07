@@ -1,6 +1,7 @@
 /** 同步和审计的只读SSR；游标仅解析已知进度字段，不把原始JSON当诊断内容回显。 */
 import { workspacePage, publicPage, resourceUrl, type WorkspaceContext } from './layout'
 import { escapeHtml } from './html'
+import { formatShanghaiTime } from './time'
 import { panel, pagination, emptyState, statusBadge, field } from './components'
 import { readSyncCursor } from '../sync/cursor'
 import { decodeSyncScope } from '../sync/scope'
@@ -41,7 +42,7 @@ export function syncRunsPage(context: WorkspaceContext, page: Page<WorkspaceSync
   })
 }
 export function auditPage(context: WorkspaceContext, page: Page<AuditRow>, filters: AuditFilters): string {
-  const rows = page.rows.map(row => `<tr><td data-label="时间">${escapeHtml(row.ts)}</td><td data-label="账号">${escapeHtml(row.account ?? '—')}</td>
+  const rows = page.rows.map(row => `<tr><td data-label="时间（北京时间）">${escapeHtml(formatShanghaiTime(row.ts))}</td><td data-label="账号">${escapeHtml(row.account ?? '—')}</td>
     <td data-label="动作">${escapeHtml(row.action)}</td><td data-label="目标">${escapeHtml(row.target ?? '—')}</td>
     <td data-label="结果">${statusBadge(row.result, row.result === 'ok' ? 'ok' : row.result === 'failed' ? 'danger' : 'neutral')}</td>
     <td data-label="请求 ID">${escapeHtml(row.request_id ?? '—')}</td></tr>`).join('')
@@ -50,7 +51,7 @@ export function auditPage(context: WorkspaceContext, page: Page<AuditRow>, filte
     content: `<form method="get" action="/audit" class="filters"><input type="hidden" name="account" value="${escapeHtml(context.accountId ?? '')}">
       ${field('动作', 'action', filters.action ?? '')}${field('结果', 'result', filters.result ?? '')}<button class="btn" type="submit">筛选</button></form>`
       + panel('操作记录', page.rows.length === 0 ? emptyState('没有匹配的审计记录', '调整账号、动作或结果筛选。')
-      : `<div class="table-wrap"><table class="resource-table"><thead><tr><th>时间</th><th>账号</th><th>动作</th><th>目标</th><th>结果</th><th>请求 ID</th></tr></thead><tbody>${rows}</tbody></table></div>`)
+      : `<div class="table-wrap"><table class="resource-table"><thead><tr><th>时间（北京时间）</th><th>账号</th><th>动作</th><th>目标</th><th>结果</th><th>请求 ID</th></tr></thead><tbody>${rows}</tbody></table></div>`)
       + pagination(page, number => resourceUrl('/audit', context, { action: filters.action, result: filters.result, page: String(number) })),
   })
 }
