@@ -42,6 +42,11 @@ export function panel(title: string, content: string, meta = ''): string {
 export function field(label: string, name: string, value = '', type = 'text', required = false, range?: { min: number; max: number; step: number }): string {
   return `<div class="field"><label for="${escapeHtml(name)}">${escapeHtml(label)}</label><input id="${escapeHtml(name)}" name="${escapeHtml(name)}" type="${escapeHtml(type)}" value="${escapeHtml(value)}"${required ? ' required' : ''}${range ? ` min="${range.min}" max="${range.max}" step="${range.step}"` : ''}></div>`
 }
+/** 未识别的深链接值保留为选中项，避免提交时静默扩大查询范围。 */
+export function selectField(label: string, name: string, options: readonly { value: string; label: string }[], value = ''): string {
+  const choices = options.some(option => option.value === value) ? options : [...options, { value, label: `当前筛选：${value}` }]
+  return `<div class="field"><label for="${escapeHtml(name)}">${escapeHtml(label)}</label><select id="${escapeHtml(name)}" name="${escapeHtml(name)}">${choices.map(option => `<option value="${escapeHtml(option.value)}"${option.value === value ? ' selected' : ''}>${escapeHtml(option.label)}</option>`).join('')}</select></div>`
+}
 /** 原生展开提供防误触与影响说明；formHtml是调用方构造的可信表单，不替代服务端校验。 */
 export function deleteConfirmation(description: string, formHtml: string): string {
   return `<details class="delete-confirm"><summary class="btn btn-sm btn-danger">删除</summary><div class="confirm-body"><p>${escapeHtml(description)}</p>${formHtml}</div></details>`

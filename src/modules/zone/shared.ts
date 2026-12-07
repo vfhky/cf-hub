@@ -8,6 +8,15 @@ export { parseZoneResult, assertZoneAccount, type CfZone } from '../../integrati
 
 export const REQUIRED_SCOPES = CF_SCOPES.zone.write
 
+/** 官方 List Zones 支持的生命周期筛选；响应中的其它状态仍按原值显示。 */
+export const ZONE_STATUS_FILTERS = [
+  { value: '', label: '全部状态' },
+  { value: 'initializing', label: '初始化中（initializing）' },
+  { value: 'pending', label: '待激活（pending）' },
+  { value: 'active', label: '已激活（active）' },
+  { value: 'moved', label: '已迁移（moved）' },
+] as const
+
 export function computeScopes(current: string | null, kind: CfErrorKind | 'ok', operation: ScopeOperation = 'write'): string | null {
   return computeScopeResult(current, CF_SCOPES.zone[operation], kind)
 }

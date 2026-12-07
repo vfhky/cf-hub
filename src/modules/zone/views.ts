@@ -1,6 +1,6 @@
 /** Zone SSR消费本次官方读取结果；动态内容转义，失败与空资源分开展示。 */
 import { workspacePage, resourceUrl, type WorkspaceContext } from '../../views/layout'
-import { panel, statusBadge, field, emptyState, livePagination, liveReadNote, accountField, confirmationField, accountSelectionPrompt } from '../../views/components'
+import { panel, statusBadge, field, selectField, emptyState, livePagination, liveReadNote, accountField, confirmationField, accountSelectionPrompt } from '../../views/components'
 import type { ResourceFilters } from '../../services/workspace'
 import type { LivePage } from '../../integrations/cf/pagination'
 import type { LiveResult } from '../../services/live-read'
@@ -9,7 +9,7 @@ import { escapeHtml } from '../../views/html'
 import { moduleOperationNote } from '../../views/operation-note'
 import { zoneManifest } from './manifest'
 import { dnsManifest } from '../dns/manifest'
-import { joinNs } from './shared'
+import { joinNs, ZONE_STATUS_FILTERS } from './shared'
 import type { AccountRow } from '../../services/cache-types'
 import type { OperationState } from '../../services/operation-state'
 
@@ -49,7 +49,7 @@ export function zoneListPage(context: WorkspaceContext, accounts: AccountRow[], 
     lede: '资源来自本次官方查询；翻页期间数据可能变化。',
     actionsHtml: `<a class="btn btn-accent" href="${escapeHtml(resourceUrl(`${zoneManifest.prefix}/new`, context))}">新建 Zone</a>`, noticeHtml,
     content: (result === undefined ? '' : `<form method="get" action="${zoneManifest.prefix}" class="filters"><input type="hidden" name="account" value="${escapeHtml(context.accountId ?? '')}">
-      ${field('搜索域名', 'q', filters.q ?? '')}${field('生命周期状态', 'status', filters.status ?? '')}<button class="btn" type="submit">筛选</button></form>`) + content
+      ${field('搜索域名', 'q', filters.q ?? '')}${selectField('生命周期状态', 'status', ZONE_STATUS_FILTERS, filters.status ?? '')}<button class="btn" type="submit">筛选</button></form>`) + content
       + (account === undefined ? '' : panel('最近写入证据', `<div class="panel-body"><p>${escapeHtml(moduleOperationNote(zoneManifest, account, states.filter(state => state.operation === 'write')))}</p></div>`)),
   })
 }
