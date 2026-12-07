@@ -29,7 +29,7 @@ export function syncRunsPage(context: WorkspaceContext, page: Page<WorkspaceSync
     return `<tr><td data-label="轮次">${escapeHtml(run.id)}</td><td data-label="任务">${escapeHtml(run.task)}</td>
       <td data-label="目标">${escapeHtml(target)}</td><td data-label="状态">${statusBadge(run.status, run.status === 'failed' ? 'danger' : run.status === 'ok' ? 'ok' : 'neutral')}</td>
       <td data-label="进度">${escapeHtml(progress)}<p>${escapeHtml(note)}</p></td>
-      <td data-label="下次可执行">${escapeHtml(run.next_attempt_at ?? '—')}</td>
+      <td data-label="下次可执行">${escapeHtml(formatShanghaiTime(run.next_attempt_at ?? ''))}</td>
       <td data-label="资源入口">${href === undefined ? '—' : `<a class="btn btn-sm" href="${escapeHtml(href)}">查看实时资源</a>`}</td></tr>`
   }).join('')
   return workspacePage({ context, title: '同步历史', activePath: '/sync-runs', breadcrumbs: [{ label: '同步历史' }],
@@ -42,7 +42,7 @@ export function syncRunsPage(context: WorkspaceContext, page: Page<WorkspaceSync
   })
 }
 export function auditPage(context: WorkspaceContext, page: Page<AuditRow>, filters: AuditFilters): string {
-  const rows = page.rows.map(row => `<tr><td data-label="时间（北京时间）">${escapeHtml(formatShanghaiTime(row.ts))}</td><td data-label="账号">${escapeHtml(row.account ?? '—')}</td>
+  const rows = page.rows.map(row => `<tr><td data-label="时间">${escapeHtml(formatShanghaiTime(row.ts))}</td><td data-label="账号">${escapeHtml(row.account ?? '—')}</td>
     <td data-label="动作">${escapeHtml(row.action)}</td><td data-label="目标">${escapeHtml(row.target ?? '—')}</td>
     <td data-label="结果">${statusBadge(row.result, row.result === 'ok' ? 'ok' : row.result === 'failed' ? 'danger' : 'neutral')}</td>
     <td data-label="请求 ID">${escapeHtml(row.request_id ?? '—')}</td></tr>`).join('')
@@ -51,7 +51,7 @@ export function auditPage(context: WorkspaceContext, page: Page<AuditRow>, filte
     content: `<form method="get" action="/audit" class="filters"><input type="hidden" name="account" value="${escapeHtml(context.accountId ?? '')}">
       ${field('动作', 'action', filters.action ?? '')}${field('结果', 'result', filters.result ?? '')}<button class="btn" type="submit">筛选</button></form>`
       + panel('操作记录', page.rows.length === 0 ? emptyState('没有匹配的审计记录', '调整账号、动作或结果筛选。')
-      : `<div class="table-wrap"><table class="resource-table"><thead><tr><th>时间（北京时间）</th><th>账号</th><th>动作</th><th>目标</th><th>结果</th><th>请求 ID</th></tr></thead><tbody>${rows}</tbody></table></div>`)
+      : `<div class="table-wrap"><table class="resource-table"><thead><tr><th>时间</th><th>账号</th><th>动作</th><th>目标</th><th>结果</th><th>请求 ID</th></tr></thead><tbody>${rows}</tbody></table></div>`)
       + pagination(page, number => resourceUrl('/audit', context, { action: filters.action, result: filters.result, page: String(number) })),
   })
 }

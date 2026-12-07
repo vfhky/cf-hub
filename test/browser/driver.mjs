@@ -118,6 +118,7 @@ export async function launchAcceptance(options) {
     check('workers_topbar_selection_opens_scoped_list', await browser.evaluate(`!!document.querySelector('form.filters')&&document.querySelector('main').textContent.includes('本次查询成功')`))
     await browser.navigate(zonePath(a))
     check('zones_first_live_page_50', await resourceRows() === runtime.WORKSPACE_PAGE_SIZE)
+    check('resource_query_time_shanghai_ssr', await browser.evaluate(`document.querySelector('main > p.hint').textContent.match(/查询时间：\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$/)!==null`))
     check('zone_name_opens_dns', await browser.evaluate(`new URL(document.querySelector('td[data-label="Zone"] a').href).pathname===${JSON.stringify(runtime.dnsManifest.prefix)}`))
     stage = 'zone_name_native_click'
     await browser.click('td[data-label="Zone"] a', true)
@@ -281,7 +282,7 @@ export async function launchAcceptance(options) {
     check('workers_deleted_official', outbound.fixture.state.domains.get('cf-a').length === 0)
     await db.prepare("INSERT INTO audit (ts, action, result) VALUES ('2026-12-07T14:00:00.916Z', 'fixture.time_display', 'ok')").run()
     await browser.navigate('/audit?action=fixture.time_display')
-    check('audit_shanghai_time_display', await browser.evaluate(`document.querySelector('tbody td').textContent==='2026-12-07 22:00:00'&&document.querySelector('thead th').textContent==='时间（北京时间）'`))
+    check('audit_shanghai_time_display', await browser.evaluate(`document.querySelector('tbody td').textContent==='2026-12-07 22:00:00'&&document.querySelector('thead th').textContent==='时间'`))
     check('mutation_audit_success', (await rows("SELECT action FROM audit WHERE result='ok' AND action LIKE 'dns_record.%' ")).length >= inputs.length * 3)
     stage = 'populated_pages_live'
     await browser.call('Emulation.setScriptExecutionDisabled', { value: true })
@@ -293,6 +294,7 @@ export async function launchAcceptance(options) {
     await browser.call('Emulation.setScriptExecutionDisabled', { value: false })
     await noResourceCache()
     stage = 'summary_shared_pool_dns_count'
+    await browser.call('Emulation.setTimezoneOverride', { timezoneId: 'America/Los_Angeles' })
     const pendingReads = new Set(); let peakReads = 0
     browser.on('Network.requestWillBeSent', event => {
       if (event.type === 'Fetch') { pendingReads.add(event.requestId); peakReads = Math.max(peakReads, pendingReads.size) }
@@ -301,9 +303,13 @@ export async function launchAcceptance(options) {
     await browser.navigate(`/dashboard?account=${a}`)
     await waitFor(() => browser.evaluate(`document.querySelector('[data-live-value="zones"]').textContent.includes('55')`))
     check('dns_initial_unqueried_after_summary', await browser.evaluate(`document.querySelector('[data-live-value="dns"]').textContent==='未查询'`))
+    check('dynamic_summary_shanghai_time_foreign_timezone', await browser.evaluate(`['zones','workers'].every(resource=>document.querySelector('[data-live-value="'+resource+'"]').textContent.match(/查询时间：\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$/)!==null)`))
     await browser.click('[data-live-count]')
     await waitFor(() => browser.evaluate(`document.querySelector('[data-live-value="dns"]').textContent.includes('完整总数：58')`))
     check('dns_count_full_scope_55_zones', await browser.evaluate(`document.querySelector('[data-live-value="dns"]').textContent.includes('55/55')`))
+    check('dynamic_dns_range_shanghai_time_foreign_timezone', await browser.evaluate(`document.querySelector('[data-live-value="dns"]').textContent.match(/时间范围：\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2} — \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$/)!==null`))
+    await browser.evaluate(`document.querySelector('[data-live-value="dns"]').scrollIntoView({ block: 'center' })`)
+    await browser.screenshot(join(root, 'fixture-datetime-overview.png'))
     check('one_shared_pool_max_three', peakReads >= 2 && peakReads <= runtime.DEFAULT_LIVE_READ_LIMITS.LIVE_READ_CONCURRENCY)
     await browser.navigate(`/dashboard?account=${a}`)
     await waitFor(() => browser.evaluate(`document.querySelector('[data-live-value="zones"]').textContent.includes('55')`))
@@ -322,6 +328,7 @@ export async function launchAcceptance(options) {
     await waitFor(() => browser.evaluate(`document.querySelector('[data-live-value="zones"]').textContent.includes('7')`))
     check('dns_count_account_switch_cancels_stale_render', await browser.evaluate(`!!document.querySelector('[data-live-account="${b}"]')&&!document.querySelector('[data-live-account="${a}"]')&&document.querySelector('[data-live-value="dns"]').textContent==='未查询'`))
     await noResourceCache()
+    await browser.call('Emulation.setTimezoneOverride', { timezoneId: '' })
     stage = 'visual_accessibility'
     await browser.navigate(dnsPath())
     for (const width of [375, 768, 1440]) {
@@ -377,7 +384,7 @@ export async function launchAcceptance(options) {
     check('csp_inline_script_blocked', await browser.evaluate(`!window.__forbiddenInline&&window.__acceptanceViolations.includes('script-src-elem')`))
     await browser.call('Emulation.setScriptExecutionDisabled', { value: true })
     await browser.navigate('/audit?action=fixture.time_display')
-    check('no_js_audit_shanghai_time_display', await browser.evaluate(`document.querySelector('tbody td').textContent==='2026-12-07 22:00:00'&&document.querySelector('thead th').textContent==='时间（北京时间）'`))
+    check('no_js_audit_shanghai_time_display', await browser.evaluate(`document.querySelector('tbody td').textContent==='2026-12-07 22:00:00'&&document.querySelector('thead th').textContent==='时间'`))
     await browser.evaluate(`document.querySelector('tbody td').scrollIntoView({ block: 'center' })`)
     await browser.screenshot(join(root, 'fixture-audit-time.png'))
     await browser.navigate(runtime.workersDomainManifest.prefix)
@@ -394,6 +401,7 @@ export async function launchAcceptance(options) {
     await browser.navigate(`/accounts/${a}/summary`)
     check('no_js_account_summary_get', (await text()).includes('55') && (await text()).includes('DNS尚未统计'))
     check('no_js_account_statistics_title', await browser.evaluate(`document.querySelector('h1').textContent==='账号资源统计'`))
+    check('no_js_summary_shanghai_query_time', await browser.evaluate(`Array.from(document.querySelectorAll('main .panel > p.hint,main .panel > p.error')).every(note=>note.textContent.match(/查询时间：\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$/)!==null)&&document.querySelectorAll('main .panel > p.hint,main .panel > p.error').length===2`))
     await browser.screenshot(join(root, 'fixture-statistics.png'))
     const statisticsLink = 'main .panel a[href^="/zones?"]'
     check('no_js_statistics_link_account_scoped', await browser.evaluate(`new URL(document.querySelector(${JSON.stringify(statisticsLink)}).href).searchParams.get('account')===${JSON.stringify(a)}`))

@@ -1,11 +1,13 @@
 /** 同源页面内读取；摘要、Zone枚举和计数共用请求池，不持久化业务状态。 */
 import { WORKSPACE_PAGE_SIZE } from '../config'
 import { LIVE_FAILURE_MESSAGES } from './components'
+import { createShanghaiTimeFormatter } from './time'
 
 export function liveDataScript(concurrency: number): string {
   return `((limit) => {
     const blocks = [...document.querySelectorAll('[data-live-account]')];
     if (blocks.length === 0) return;
+    const formatShanghaiTime = (${createShanghaiTimeFormatter.toString()})();
     let generation = 0, active = 0;
     const queue = [], controllers = new Set(), values = new Map(), counts = new Map();
     const totals = document.querySelector('[data-live-totals]');
@@ -70,7 +72,7 @@ export function liveDataScript(concurrency: number): string {
         + ' · 已统计Zone：' + state.verifiedZones + '/' + state.enumeratedZones
         + ' · 未知Zone：' + state.unknownZones + ' · 失败Zone：' + state.failedZones
         + (state.enumerationComplete ? '' : ' · 枚举未完成')
-        + ' · 时间范围：' + state.startedAt + ' — ' + (state.finishedAt || '查询中'));
+        + ' · 时间范围：' + formatShanghaiTime(state.startedAt) + ' — ' + (state.finishedAt ? formatShanghaiTime(state.finishedAt) : '查询中'));
       aggregate();
     }
     async function count(block) {
@@ -136,7 +138,7 @@ export function liveDataScript(concurrency: number): string {
           const failure = validResult(result) && result.status === 'error' ? failureMessages[result.error && result.error.kind] : null;
           text(block, resource, label + '：' + (row[resource] === null ? '数量未知，请主动重查' : row[resource])
             + (typeof failure === 'string' ? ' · 读取失败：' + failure : '')
-            + (validResult(result) ? ' · 查询时间：' + result.queriedAt : ''));
+            + (validResult(result) ? ' · 查询时间：' + formatShanghaiTime(result.queriedAt) : ''));
         }
         values.set(accountId, row); aggregate();
       }).catch(() => {

@@ -3,8 +3,8 @@ import { build } from 'esbuild'
 import { runInNewContext } from 'node:vm'
 import { fileURLToPath, URL } from 'node:url'
 
-async function script() {
-  const compiled = await build({ entryPoints: [fileURLToPath(new URL('../../src/views/live-data.ts', import.meta.url))], bundle: true, write: false, platform: 'node', format: 'cjs', logLevel: 'silent' }).catch(() => null)
+async function script(minify = false) {
+  const compiled = await build({ entryPoints: [fileURLToPath(new URL('../../src/views/live-data.ts', import.meta.url))], bundle: true, write: false, platform: 'node', format: 'cjs', minify, logLevel: 'silent' }).catch(() => null)
   expect(compiled, '页面内实时脚本尚未实现').not.toBeNull()
   const module = { exports: {} as { liveDataScript: (concurrency: number) => string } }
   runInNewContext(compiled!.outputFiles[0]!.text, { module, exports: module.exports })
@@ -45,8 +45,11 @@ function scriptHarness(source: string, accountIds: readonly string[]) {
   }
   const document = { querySelectorAll: (selector: string) => selector === '[data-live-account]' ? blocks : selector === '[data-account-switch]' ? [select] : [],
     querySelector: (selector: string) => selector === '[data-live-totals]' ? total : null, addEventListener: events.addEventListener.bind(events) }
-  runInNewContext(source, { document, window: { addEventListener: events.addEventListener.bind(events) }, fetch, URL, URLSearchParams, AbortController, location: { origin: 'https://script.example.test' } })
+  let now = '2026-12-07T15:59:59.916Z'
+  class HarnessDate extends Date { constructor(value?: string) { super(value ?? now) } }
+  runInNewContext(source, { document, window: { addEventListener: events.addEventListener.bind(events) }, fetch, URL, URLSearchParams, AbortController, Date: HarnessDate, location: { origin: 'https://script.example.test' } })
   return {
+    setTime(value: string) { now = value },
     startCount(id: string) { blocks.find(block => block.dataset.liveAccount === id)!.children['[data-live-count]']!.emit('click') },
     switchAccount(_id: string) { select.emit('change') }, leave() { events.emit('pagehide') }, resume() { events.emit('pageshow') },
     resolve(url: string, body: unknown) { const request = pending.find(value => value.url === url && !value.settled); expect(request, url).toBeDefined(); request!.resolve(body) },
@@ -64,6 +67,29 @@ const page = (ids: string[], nextPage: number | null = null, total: number | nul
 async function ready() {
   const h = scriptHarness(await script(), ['a']); h.resolve('/accounts/a/summary', summary('a')); await flush(); h.startCount('a'); await flush(); return h
 }
+describe('页面内动态北京时间显示', () => {
+  it.each([false, true])('minify=%s的真实生成脚本将成功和失败查询时间转换为北京时间', async minify => {
+    const h = scriptHarness(await script(minify), ['a'])
+    const result = { accountId: 'a', zones: ok(7), workers: fail() }
+    h.resolve('/accounts/a/summary', result); await flush()
+    expect(h.text('a').match(/查询时间：2026-12-06 08:00:00/g) ?? []).toHaveLength(2)
+    expect(h.text('a')).not.toContain('2026-12-06T00:00:00Z')
+    expect(result.zones.queriedAt).toBe('2026-12-06T00:00:00Z')
+    expect(result.workers.queriedAt).toBe('2026-12-06T00:00:00Z')
+    h.leave()
+  })
+  it('DNS统计开始与结束都使用北京时间，保留查询中状态并正确跨日', async () => {
+    const h = await ready()
+    expect(h.text('a')).toContain('时间范围：2026-12-07 23:59:59 — 查询中')
+    h.resolve('/zones?account=a&page=1', page(['x'])); await flush()
+    h.setTime('2026-12-07T16:00:01.100Z')
+    h.resolve('/dns-records/count?account=a&zone=x', { accountId: 'a', result: ok({ zoneId: 'x', count: 3 }) }); await flush()
+    expect(h.text('a')).toContain('时间范围：2026-12-07 23:59:59 — 2026-12-08 00:00:01')
+    expect(h.text('a')).not.toContain('T15:59:59')
+    expect(h.text('a')).not.toContain('T16:00:01')
+    expect(h.text('a')).toContain('完整总数：3')
+  })
+})
 describe('页面内共享读取池与过期结果隔离', () => {
   it('当前可见摘要与多个统计共用最多三个槽，不遍历其他账号页', async () => {
     const h = scriptHarness(await script(), ['a', 'b', 'c', 'd']); await flush()

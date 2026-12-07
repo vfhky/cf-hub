@@ -140,7 +140,7 @@ describe('统一模块装配与真实能力边界', () => {
     } finally { fetcher.mockRestore() }
   })
   it.each([zoneManifest, workersDomainManifest])('$id 停用POST不续跑，历史页保留实际截止时间', async manifest => {
-    const deadline = new Date(Date.now() + 60_000).toISOString()
+    const deadline = '2099-01-01T00:00:00Z'
     await exec(env.DB, `INSERT INTO sync_runs (id, task, status, cursor, next_attempt_at)
       VALUES ('waiting', ?, 'partial', '0', ?)`, manifest.syncHistory!.taskId, deadline)
     const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ success: true, result: [] }))
@@ -150,7 +150,8 @@ describe('统一模块装配与真实能力边界', () => {
       expect(await response.text()).toContain('同步已停用')
       const html = await (await worker.fetch(request('/sync-runs'), env, createExecutionContext())).text()
       expect(html).toContain('同步历史')
-      expect(html).toContain(deadline)
+      expect(html).toContain('2099-01-01 08:00:00')
+      expect(html).not.toContain(deadline)
       expect(html).not.toContain('已排队')
       expect(fetcher).not.toHaveBeenCalled()
       expect(await query(env.DB, 'SELECT id FROM sync_runs')).toEqual([{ id: 'waiting' }])

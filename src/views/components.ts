@@ -1,5 +1,6 @@
 /** 安全SSR原语；content/html仅接收服务端构造的片段，动态文案统一转义。 */
 import { escapeHtml } from './html'
+import { formatShanghaiTime } from './time'
 import type { Page } from '../services/workspace'
 import type { LivePagination } from '../integrations/cf/pagination'
 import type { LiveResult, LiveFailureKind } from '../services/live-read'
@@ -11,7 +12,7 @@ export const LIVE_FAILURE_MESSAGES: Readonly<Record<LiveFailureKind, string>> = 
 
 /** 失败不是空集合；仅展示固定分类与本次查询时间。 */
 export function liveReadNote(result: LiveResult<unknown>): string {
-  return `<p class="${result.status === 'ok' ? 'hint' : 'error'}">实时读取${result.status === 'error' ? ` · 读取失败：${LIVE_FAILURE_MESSAGES[result.error.kind]} · 数量未知` : ' · 本次查询成功'} · ${escapeHtml(result.queriedAt)}</p>`
+  return `<p class="${result.status === 'ok' ? 'hint' : 'error'}">实时读取${result.status === 'error' ? ` · 读取失败：${LIVE_FAILURE_MESSAGES[result.error.kind]} · 数量未知` : ' · 本次查询成功'} · 查询时间：${escapeHtml(formatShanghaiTime(result.queriedAt))}</p>`
 }
 
 export function icon(name: string): string {
