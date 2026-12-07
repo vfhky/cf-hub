@@ -70,11 +70,12 @@ export function accountsPanel(
   const rows = accounts
     .map(
       (a) => `<tr>
-<td data-label="账号名">${escapeHtml(a.name)}</td>
+<td data-label="账号名"><a href="/accounts/${encodeURIComponent(a.id)}">${escapeHtml(a.name)}</a></td>
 <td data-label="CF Account ID">${escapeHtml(a.cfAccountId)}</td>
 <td data-label="Token 权限" class="muted">${escapeHtml(a.scopes ?? '权限未验证')}</td>
 <td data-label="操作">
 <div class="cell-actions">
+<a class="btn btn-sm" href="${escapeHtml(resourceUrl('/dashboard', { accountId: a.id }))}">进入工作台</a>
 ${deleteConfirmation(`将移除 ${a.name}（${a.cfAccountId}）的本地凭据，之后无法通过本控制台管理该账号；不会删除 Cloudflare 远端账号或资源。`, `<form method="post" action="/accounts/${encodeURIComponent(a.id)}/delete" data-mutation>
 ${confirmToken === undefined ? '' : `<input type="hidden" name="confirm_token" value="${escapeHtml(confirmToken)}">`}
 <button class="btn btn-sm btn-danger" type="submit">确认删除</button>

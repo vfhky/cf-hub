@@ -113,9 +113,10 @@ export function accountsRoutes(options: AccountsRouteOptions): Hono<{ Bindings: 
     // 错误页复用当前会话的稳定凭据并刷新根 Cookie，允许修正字段后继续提交。
     const confirmToken = c.get('confirmationToken')
     const context = basicWorkspaceContext(accounts, confirmToken)
-    const response = c.html(values === undefined
-      ? accountsPage(accounts.map(row => ({ id: row.id, name: row.name, cfAccountId: row.cf_account_id, scopes: row.scopes })), error, confirmToken, undefined, context)
-      : accountNewPage(context, error, values), 200)
+    const page = values === undefined ? await listWorkspaceAccounts(db) : undefined
+    const response = c.html(page === undefined
+      ? accountNewPage(context, error, values)
+      : accountsPage(page.rows.map(row => ({ id: row.id, name: row.name, cfAccountId: row.cf_account_id, scopes: row.scopes })), error, confirmToken, page, context), 200)
     setConfirmationCookies(response.headers, confirmToken)
     return response
   }

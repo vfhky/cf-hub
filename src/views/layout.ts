@@ -46,7 +46,7 @@ export function workspacePage(options: { context: WorkspaceContext; title: strin
 <p class="sidebar-caption">账号工作台</p><nav aria-label="主导航">${nav}</nav><p class="sidebar-foot">实时资源 · 安全操作</p></div></details>
 <div class="workspace-main"><header class="workspace-topbar">
 <form id="account-context" method="get" action="${escapeHtml(resourceUrl(activePath, {}))}"><label for="context-account">当前账号</label>
-<select id="context-account" name="account" data-account-switch><option value="">${accountPlaceholder}</option>${accounts}</select><button class="btn btn-sm" type="submit">切换</button></form>
+<select id="context-account" name="account" data-account-switch><option value="">${accountPlaceholder}</option>${accounts}</select><button class="btn btn-sm" type="submit">切换</button><a class="btn btn-sm" href="/accounts">更多账号</a></form>
 <div class="topbar-actions"><button class="btn btn-sm" type="button" data-theme-toggle>主题：自动</button>
 <form method="post" action="/logout"><button class="btn btn-sm" type="submit">登出</button></form></div></header>
 <main id="main-content" tabindex="-1"><nav class="breadcrumbs" aria-label="面包屑"><ol>${crumbs}</ol></nav>

@@ -12,6 +12,7 @@ import { openAcceptanceBrowser, waitFor } from './cdp.mjs'
 import { textContrast, browserZoom, pressKey } from './accessibility.mjs'
 import { auditUiLayout } from './ui-layout.mjs'
 import { auditBrand } from './ui-brand.mjs'
+import { auditAccountDirectory } from './ui-directory.mjs'
 import { loadReadonlyAccounts, withReadonlyToken, runReadonlyWorkspace } from './readonly.mjs'
 
 async function contracts() {
@@ -440,6 +441,7 @@ export async function launchAcceptance(options) {
     check('no_js_account_switch_native_get', await resourceRows() === 7 && (await text()).includes('beta0.example.test') && !(await text()).includes('alpha0.example.test'))
     await browser.navigate(dnsPath('zone-a-0', '/count'))
     check('no_js_dns_count_get', (await text()).includes(`共 ${outbound.fixture.state.records.get('zone-a-0').length} 条`))
+    await auditAccountDirectory({ browser, db, rows, root, check, pageSize: runtime.WORKSPACE_PAGE_SIZE, a, countRequests: () => trace.length })
     await noResourceCache()
     await browser.call('Emulation.setScriptExecutionDisabled', { value: false })
     check('fixture_trace_no_remote_cf_write', trace.every(entry => ['GET','POST','PATCH','PUT','DELETE','OTHER'].includes(entry.method) && Number.isInteger(entry.status)))
