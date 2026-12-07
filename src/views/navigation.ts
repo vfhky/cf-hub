@@ -2,7 +2,7 @@
 import { MODULE_REGISTRY } from '../modules/registry'
 import type { ModuleManifest } from '../modules/types'
 
-export interface NavigationItem { id: string; prefix: string; label: string; icon: string; order: number }
+export interface NavigationItem extends NonNullable<ModuleManifest['navigation']> { id: string; prefix: string }
 interface CoreRoute { id: string; prefix: string; protected: boolean; navigation?: Omit<NavigationItem, 'id' | 'prefix'> }
 export const CORE_ROUTES: readonly CoreRoute[] = [
   { id: 'overview', prefix: '/dashboard', protected: true, navigation: { label: '总览', icon: 'grid', order: 10 } },

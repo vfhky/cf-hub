@@ -32,6 +32,9 @@ export function statusBadge(label: string, kind: 'neutral' | 'ok' | 'warning' | 
 export function emptyState(title: string, hint: string, actionHtml = ''): string {
   return `<div class="empty-state"><h2>${escapeHtml(title)}</h2><p class="muted">${escapeHtml(hint)}</p>${actionHtml}</div>`
 }
+export function accountSelectionPrompt(): string {
+  return emptyState('请选择账号', '请在页面顶部选择账号后读取和搜索资源。')
+}
 export function panel(title: string, content: string, meta = ''): string {
   return `<section class="panel"><div class="panel-head"><h2>${escapeHtml(title)}</h2><span class="meta">${escapeHtml(meta)}</span></div>${content}</section>`
 }

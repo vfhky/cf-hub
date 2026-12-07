@@ -286,7 +286,7 @@ describe('冒烟：登录、实时资源与显式历史算法', () => {
       const page = await get(path)
       expect(page.status, path).toBe(200)
       const body = await page.text()
-      expect(body, path).toContain(path === '/zones' ? '请选择账号' : '请先选择账号')
+      expect(body, path).toContain('请选择账号')
       for (const needle of FORBIDDEN_IN_BODY) {
         expect(body.includes(needle), `${path} body 不得包含 ${needle}`).toBe(false)
       }

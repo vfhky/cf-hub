@@ -33,7 +33,7 @@ describe('Workers SinglePage实时读取', () => {
     for (const table of ['zones', 'worker_domains', 'operation_state', 'audit']) expect(await query(env.DB, `SELECT * FROM ${table}`)).toEqual([])
   })
   it('无账号明确选择，本地非法账号零CF', async () => {
-    expect(await (await w.get('/worker-domains')).text()).toContain('请先选择账号')
+    expect(await (await w.get('/worker-domains')).text()).toContain('请选择账号')
     expect((await w.get('/worker-domains?account=missing')).status).toBe(404)
     expect(calls).toEqual([])
   })

@@ -1,6 +1,6 @@
 /** Workers SSR只展示本次官方结果和最近写入证据；不增加绑定编辑。 */
 import { workspacePage, resourceUrl, type WorkspaceContext } from '../../views/layout'
-import { panel, statusBadge, field, emptyState, livePagination, liveReadNote, confirmationField } from '../../views/components'
+import { panel, statusBadge, field, emptyState, livePagination, liveReadNote, confirmationField, accountSelectionPrompt } from '../../views/components'
 import { escapeHtml } from '../../views/html'
 import { moduleOperationNote } from '../../views/operation-note'
 import { workersDomainManifest } from './manifest'
@@ -11,15 +11,11 @@ import type { CfWorkerDomain, CfZone } from '../../integrations/cf/resources'
 import type { LivePage } from '../../integrations/cf/pagination'
 import type { LiveResult } from '../../services/live-read'
 
-function selectAccount(context: WorkspaceContext): string {
-  return emptyState('请先选择账号', '资源读取只针对明确选择的账号，不默认使用第一个账号。')
-    + context.accounts.map(account => `<a class="btn" href="${escapeHtml(resourceUrl(workersDomainManifest.prefix, { accountId: account.id }))}">${escapeHtml(account.name)}</a>`).join('')
-}
 export function workerDomainCreatePage(context: WorkspaceContext, result: LiveResult<LivePage<CfZone>> | undefined, filters: ResourceFilters, noticeHtml?: string): string {
   const page = result?.status === 'ok' ? result.data : undefined
   return workspacePage({ context, title: '新建自定义域', activePath: workersDomainManifest.prefix,
     breadcrumbs: [{ label: 'Workers 自定义域', href: resourceUrl(workersDomainManifest.prefix, context) }, { label: '新建自定义域' }], noticeHtml,
-    content: result === undefined ? selectAccount(context) : liveReadNote(result) + (page === undefined
+    content: result === undefined ? accountSelectionPrompt() : liveReadNote(result) + (page === undefined
       ? `<a class="btn" href="${escapeHtml(resourceUrl(`${workersDomainManifest.prefix}/new`, context))}">重新查询Zone</a>`
       : `<form method="get" action="${workersDomainManifest.prefix}/new" class="filters"><input type="hidden" name="account" value="${escapeHtml(context.accountId!)}">${field('搜索Zone', 'q', filters.q ?? '')}<button class="btn" type="submit">筛选Zone</button></form>`
         + panel('新建自定义域', page.items.length === 0 ? emptyState('当前页没有可选Zone', '请调整筛选或页码；本次结果仅反映当前凭据可见范围。')
@@ -40,7 +36,7 @@ export function workerDomainListPage(context: WorkspaceContext, accounts: Accoun
       <button class="btn btn-sm btn-danger" type="submit">删除</button></form></td></tr>`).join('') ?? ''
   return workspacePage({ context, title: 'Workers 自定义域', activePath: workersDomainManifest.prefix, breadcrumbs: [{ label: 'Workers 自定义域' }], noticeHtml,
     actionsHtml: `<a class="btn btn-accent" href="${escapeHtml(resourceUrl(`${workersDomainManifest.prefix}/new`, context))}">新建自定义域</a>`,
-    content: result === undefined ? selectAccount(context) : liveReadNote(result) + (page === undefined
+    content: result === undefined ? accountSelectionPrompt() : liveReadNote(result) + (page === undefined
       ? `<a class="btn" href="${escapeHtml(resourceUrl(workersDomainManifest.prefix, context))}">重新查询</a>`
       : `<form method="get" action="${workersDomainManifest.prefix}" class="filters"><input type="hidden" name="account" value="${escapeHtml(context.accountId!)}">${field('搜索域名', 'q', filters.q ?? '')}${field('状态', 'status', filters.status ?? '')}<button class="btn" type="submit">筛选</button></form>`
         + panel('Workers 自定义域', page.items.length === 0 ? emptyState('还没有匹配的自定义域', '本次结果仅反映当前凭据可见范围。')

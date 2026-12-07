@@ -81,6 +81,32 @@ describe('公共布局与导航SSOT', () => {
     expect(() => resourceUrl('//outside.example.test', context)).toThrow()
     expect(() => resourceUrl('https://outside.example.test', context)).toThrow()
   })
+  it.each(['/zones', '/worker-domains', '/dns-records'])('%s顶栏明确单账号选择，不将未选状态标成全部账号', async activePath => {
+    const { workspacePage, basicWorkspaceContext } = await layout()
+    const html = workspacePage({ title: '资源', context: basicWorkspaceContext([{ id: 'a', name: 'A' }], 'fixture-confirm'), activePath, breadcrumbs: [], content: '' })
+    const form = html.match(/<form[^>]*id="account-context"[\s\S]*?<\/form>/)?.[0] ?? ''
+    expect(form).toContain('<option value="">请选择账号</option>')
+    expect(form).not.toContain('全部账号')
+  })
+  it.each(['/dashboard', '/accounts', '/audit'])('%s顶栏仍允许全部账号范围', async activePath => {
+    const { workspacePage, basicWorkspaceContext } = await layout()
+    const html = workspacePage({ title: '核心页', context: basicWorkspaceContext([], 'fixture-confirm'), activePath, breadcrumbs: [], content: '' })
+    expect(html).toContain('<option value="">全部账号</option>')
+  })
+  it('账号选择提示来自导航元信息，不绑定具体模块路径', async () => {
+    const { workspacePage } = await layout()
+    const html = workspacePage({ title: '资源', context: { accounts: [], confirmToken: '', navigation: [{ id: 'fixture', prefix: '/fixture-resource', label: '资源', icon: 'list', order: 1, accountRequired: true }] }, activePath: '/fixture-resource', breadcrumbs: [], content: '' })
+    expect(html).toContain('<option value="">请选择账号</option>')
+  })
+  it.each(['/zones?q=alpha&status=active&page=2', '/worker-domains?q=alpha', '/worker-domains/new?q=alpha'])('%s未选账号只引导顶部选择，不显示无效搜索或重复账号入口', async path => {
+    const html = await (await get(path)).text()
+    const main = html.match(/<main id="main-content"[\s\S]*?<\/main>/)?.[0] ?? ''
+    expect(main).toContain('请在页面顶部选择账号')
+    expect(main).not.toContain('class="filters"')
+    expect(main).not.toContain('<table')
+    expect(main).not.toMatch(/href="\/worker-domains\?account=/)
+    expect(vi.mocked(fetch)).not.toHaveBeenCalled()
+  })
   it('untrusted_names_are_escaped：账号、标题和面包屑不能变成活动HTML', async () => {
     const { workspacePage } = await layout()
     const name = '<img src=x onerror="alert(1)">'
@@ -259,7 +285,7 @@ describe('只读模型、有界分页与真实页面', () => {
     expect(html).toContain(`href="${path}?account=tail&amp;q=resource&amp;page=3"`)
     if (path === '/worker-domains') {
       const global = await (await get(`${path}?q=resource&page=3`)).text()
-      expect(global).toContain('请先选择账号')
+      expect(global).toContain('请选择账号')
     } else {
       expect(await (await get('/zones?q=resource&page=3')).text()).toContain('请选择账号')
     }

@@ -333,7 +333,7 @@ describe('GET /worker-domains：显式账号实时读取', () => {
     const res = await get('/worker-domains', { auth: true })
     expect(res.status).toBe(200)
     const body = await res.text()
-    expect(body).toContain('请先选择账号')
+    expect(body).toContain('请选择账号')
     expect(body).not.toContain('wd-a.example.com')
     expect(body).not.toContain('wd-b.example.com')
     expect(fetchMock).toHaveBeenCalledTimes(0)

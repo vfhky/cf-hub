@@ -1,6 +1,6 @@
 /** Zone SSR消费本次官方读取结果；动态内容转义，失败与空资源分开展示。 */
 import { workspacePage, resourceUrl, type WorkspaceContext } from '../../views/layout'
-import { panel, statusBadge, field, emptyState, livePagination, liveReadNote, accountField, confirmationField } from '../../views/components'
+import { panel, statusBadge, field, emptyState, livePagination, liveReadNote, accountField, confirmationField, accountSelectionPrompt } from '../../views/components'
 import type { ResourceFilters } from '../../services/workspace'
 import type { LivePage } from '../../integrations/cf/pagination'
 import type { LiveResult } from '../../services/live-read'
@@ -39,7 +39,7 @@ export function zoneListPage(context: WorkspaceContext, accounts: AccountRow[], 
     <td data-label="生命周期">${statusBadge(zone.status)}</td><td data-label="暂停状态">${zone.paused === null ? '暂停状态未知' : zone.paused ? 'paused · 已暂停' : 'unpaused · 未暂停'}</td>
     <td data-label="分配的 NS">${escapeHtml(joinNs(zone.name_servers) ?? '未返回')}</td>
     <td data-label="操作">${zoneActions(context, zone)}</td></tr>`).join('') ?? ''
-  const content = result === undefined ? emptyState('请选择账号', '资源按所选账号实时读取，不默认选择第一项。')
+  const content = result === undefined ? accountSelectionPrompt()
     : liveReadNote(result) + (page === undefined ? `<a class="btn" href="${escapeHtml(resourceUrl(zoneManifest.prefix, context))}">重新查询</a>`
       : panel('Zone', page.items.length === 0 ? emptyState(page.outOfRange ? '此页无结果或数据已变更' : '还没有匹配的 Zone', '查询仅反映当前凭据的可见范围。')
         : `<div class="table-wrap"><table class="resource-table"><thead><tr><th>账号</th><th>Zone</th><th>生命周期</th><th>暂停状态</th><th>分配的 NS</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>`, `本页 ${page.items.length} 条`)
@@ -47,8 +47,8 @@ export function zoneListPage(context: WorkspaceContext, accounts: AccountRow[], 
   return workspacePage({ context, title: '域名管理', activePath: zoneManifest.prefix, breadcrumbs: [{ label: '域名管理' }],
     lede: '资源来自本次官方查询；翻页期间数据可能变化。',
     actionsHtml: `<a class="btn btn-accent" href="${escapeHtml(resourceUrl(`${zoneManifest.prefix}/new`, context))}">新建 Zone</a>`, noticeHtml,
-    content: `<form method="get" action="${zoneManifest.prefix}" class="filters"><input type="hidden" name="account" value="${escapeHtml(context.accountId ?? '')}">
-      ${field('搜索域名', 'q', filters.q ?? '')}${field('生命周期状态', 'status', filters.status ?? '')}<button class="btn" type="submit">筛选</button></form>` + content
+    content: (result === undefined ? '' : `<form method="get" action="${zoneManifest.prefix}" class="filters"><input type="hidden" name="account" value="${escapeHtml(context.accountId ?? '')}">
+      ${field('搜索域名', 'q', filters.q ?? '')}${field('生命周期状态', 'status', filters.status ?? '')}<button class="btn" type="submit">筛选</button></form>`) + content
       + (account === undefined ? '' : panel('最近写入证据', `<div class="panel-body"><p>${escapeHtml(moduleOperationNote(zoneManifest, account, states.filter(state => state.operation === 'write')))}</p></div>`)),
   })
 }

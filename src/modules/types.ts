@@ -22,7 +22,7 @@ export interface ModuleManifest {
   auditEvents: readonly string[]
   sync?: { taskId: string; scope: 'account' | 'zone' }
   syncHistory?: { taskId: string; scope: 'account' | 'zone' }
-  navigation?: { label: string; icon: string; order: number }
+  navigation?: { label: string; icon: string; order: number; accountRequired?: boolean }
   navigationGroup?: string
 }
 export interface SyncTaskDef {

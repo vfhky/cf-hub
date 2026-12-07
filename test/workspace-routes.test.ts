@@ -171,7 +171,7 @@ describe('独立创建入口与显式归属', () => {
     const html = await response.text()
     expect(response.status).toBe(200)
     if (path === '/worker-domains') {
-      expect(html).toContain('请先选择账号')
+      expect(html).toContain('请选择账号')
       expect(html).not.toContain('data-mutation')
       expect(vi.mocked(fetch)).not.toHaveBeenCalled()
       return
