@@ -3,6 +3,23 @@ import { join } from 'node:path'
 import { waitFor } from './cdp.mjs'
 
 export async function auditUiLayout({ browser, root, check, a, dnsPath }) {
+  const alignment = []
+  for (const width of [375, 768, 1024, 1440]) {
+    await browser.call('Emulation.setDeviceMetricsOverride', { width, height: 1000, deviceScaleFactor: 1, mobile: false })
+    await browser.navigate(`/zones/zone-a-0?account=${a}`)
+    alignment.push(await browser.evaluate(`(() => {
+      const buttons=[...document.querySelectorAll('.panel-body .cell-actions .btn')];
+      return buttons.length===4&&buttons.every(el=>Math.abs(el.getBoundingClientRect().height-44)<2);
+    })()`))
+    await browser.navigate(`${dnsPath('zone-a-0', '/new')}&type=MX`)
+    alignment.push(await browser.evaluate(`(() => {
+      const input=document.querySelector('[name="name"]'),area=document.querySelector('[name="content"]');
+      const rect=input.getBoundingClientRect(),other=area.getBoundingClientRect();
+      return rect.height>=44&&rect.height<=50&&(other.left>=rect.right-2?Math.abs(rect.top-other.top)<2:other.top>=rect.bottom);
+    })()`))
+    if (width===1440) await browser.screenshot(join(root, 'fixture-ui-control-alignment.png'))
+  }
+  check('ui_nested_actions_and_form_controls_aligned', alignment.every(Boolean))
   await browser.navigate(`/dashboard?account=${a}`)
   await waitFor(() => browser.evaluate(`document.querySelector('[data-live-value="zones"]').textContent.includes('55')`))
   for (const width of [375, 768, 1024, 1440]) {

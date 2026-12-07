@@ -78,6 +78,14 @@ describe('原生表单与操作目标契约', () => {
     expect(html).toContain('<dt>代理</dt><dd>DNS-only</dd>')
     expect(html).toContain('<dt>MX优先级</dt><dd>10</dd>')
   })
+  it.each([['创建', undefined], ['编辑', record({ type: 'A', content: '192.0.2.1', priority: null, proxiable: true })]] as const)('DNS%s的提交与返回链接在同一原生操作行', (_name, current) => {
+    const form = mutationForm(dnsFormPage(context, account, zone, {}, current))
+    expect(form).toMatch(/<div class="cell-actions">\s*<button[^>]*type="submit"[\s\S]*<a[^>]*>返回记录列表<\/a>\s*<\/div>/)
+  })
+  it('DNS删除提交与取消在同一原生操作行', () => {
+    const form = mutationForm(dnsDeletePage(context, account, zone, record()))
+    expect(form).toMatch(/<div class="cell-actions">\s*<button[^>]*type="submit"[\s\S]*<a[^>]*>取消<\/a>\s*<\/div>/)
+  })
   it('删除TXT目标按原文本显示且转义，不把内容变成HTML', () => {
     const html = dnsDeletePage(context, account, zone, record({ type: 'TXT', content: '<img src=x onerror=alert(1)>\n  value  ', priority: null }))
     expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;\n  value  ')
