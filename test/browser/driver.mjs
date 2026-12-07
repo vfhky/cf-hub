@@ -11,6 +11,7 @@ import { FIXTURE_ACCOUNTS } from './fixtures.mjs'
 import { openAcceptanceBrowser, waitFor } from './cdp.mjs'
 import { textContrast, browserZoom, pressKey } from './accessibility.mjs'
 import { auditUiLayout } from './ui-layout.mjs'
+import { auditBrand } from './ui-brand.mjs'
 import { loadReadonlyAccounts, withReadonlyToken, runReadonlyWorkspace } from './readonly.mjs'
 
 async function contracts() {
@@ -69,11 +70,14 @@ export async function launchAcceptance(options) {
     stage = 'setup'
     const password = randomBytes(48).toString('base64url')
     await browser.navigate('/setup')
+    if (options.mode === 'fixture') await auditBrand({ browser, root, check, label: 'setup' })
     check('setup_native_password_length_hint', await browser.evaluate(`['password','password_confirm'].every(name=>{const input=document.querySelector('[name="'+name+'"]');return input.minLength===32&&input.getAttribute('aria-describedby')==='password-hint'})&&document.querySelector('#password-hint').textContent.includes('32')`))
     await browser.submit('form[action="/setup"]', { username: 'acceptance-admin', password, password_confirm: password })
     check('setup_redirect_login', await browser.evaluate(`location.pathname==='/login'`))
+    if (options.mode === 'fixture') await auditBrand({ browser, root, check, label: 'login' })
     await browser.submit('form[action="/login"]', { username: 'acceptance-admin', password })
     check('login_dashboard', await browser.evaluate(`location.pathname==='/dashboard'`))
+    if (options.mode === 'fixture') await auditBrand({ browser, root, check, label: 'workspace' })
     const nav = await browser.evaluate(`Array.from(document.querySelectorAll('nav[aria-label="主导航"] a')).map(a=>new URL(a.href).pathname)`)
     check('five_registered_categories', nav.length === 5 && new Set(nav).size === 5 && JSON.stringify(nav) === JSON.stringify(runtime.buildNavigation().map(item => item.prefix)))
     for (const path of nav) {

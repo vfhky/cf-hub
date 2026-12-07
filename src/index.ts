@@ -20,6 +20,7 @@ import { logoutRoute } from './auth/logout'
 import { setupRoute, setupNamespaceGate } from './setup/routes'
 import { APP_CSS } from './views/styles'
 import { APP_JS } from './views/assets'
+import { BRAND_ASSET_PATH, FAVICON_PATH, BRAND_SVG } from './views/brand'
 import { CORE_ROUTES, buildNavigation, buildNavigationGroups } from './views/navigation'
 import { overviewPage } from './views/overview'
 import { loadWorkspaceAccounts, listWorkspaceAccounts, loadOverviewTotals, readWorkspaceOperations, listSyncRuns, listAudit, parsePage, WorkspaceContextError } from './services/workspace'
@@ -161,6 +162,10 @@ export default {
 
     app.get('/assets/app.js', c => c.body(`${APP_JS}\n${liveDataScript(config.LIVE_READ_CONCURRENCY)}`, 200, {
       'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'public, max-age=3600',
+    }))
+
+    for (const path of [BRAND_ASSET_PATH, FAVICON_PATH]) app.get(path, c => c.body(BRAND_SVG, 200, {
+      'content-type': 'image/svg+xml; charset=utf-8', 'cache-control': 'public, max-age=3600',
     }))
 
     // 受保护路由：无有效会话 → 302 /login。登录路由（/login）是公开的，不在列表里，

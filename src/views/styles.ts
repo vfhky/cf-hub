@@ -1,4 +1,6 @@
 /** 三层tokens及公共响应式组件；同源CSS满足严格CSP，明暗语义成对定义。 */
+import { BRAND_COLORS } from './brand'
+
 const DARK_TOKENS = `color-scheme:dark;
   --bg:var(--p-neutral-950);--card:var(--p-neutral-900);--card-2:var(--p-neutral-800);
   --field:var(--p-neutral-950);--field-focus:var(--p-neutral-950);
@@ -14,8 +16,8 @@ export const APP_CSS = `
 :root{
   --p-white:#fff;--p-neutral-50:#f7f8fa;--p-neutral-100:#f0f2f5;--p-neutral-200:#e2e6ec;
   --p-neutral-400:#a4aebb;--p-neutral-500:#636f7f;--p-neutral-700:#354152;
-  --p-neutral-800:#202937;--p-neutral-900:#151c26;--p-neutral-950:#0f141c;
-  --p-orange-100:#fff1e5;--p-orange-300:#ffb36d;--p-orange-500:#ef8731;--p-orange-700:#a8490b;--p-orange-950:#352216;
+  --p-neutral-800:#202937;--p-neutral-900:#151c26;--p-neutral-950:${BRAND_COLORS.ink};
+  --p-orange-100:#fff1e5;--p-orange-300:#ffb36d;--p-orange-500:${BRAND_COLORS.orange};--p-orange-700:#a8490b;--p-orange-950:#352216;
   --p-red-100:#fdebe9;--p-red-400:#ffaaa2;--p-red-700:#a72d29;--p-red-950:#351c1c;
   --p-green-100:#e8f5ed;--p-green-400:#90d4a8;--p-green-700:#206d40;--p-green-950:#142d21;
   --p-amber-100:#fff3d6;--p-amber-300:#f2c867;--p-amber-700:#825a03;--p-amber-950:#332a16;
@@ -64,7 +66,7 @@ h2{margin:0;font-size:17px;font-weight:600}h3{margin:0;font-size:15px}
 .hint{font-size:13px;margin:var(--p-space-4) 0 0}.eyebrow{font:500 11px/1.4 var(--mono);letter-spacing:.1em;color:var(--text-3);margin:0 0 var(--p-space-2)}
 .brand{display:flex;align-items:center;gap:var(--p-space-2);color:var(--text);text-decoration:none;font-weight:650;letter-spacing:-.025em;font-size:20px}
 .brand:hover{text-decoration:none}.brand-name{color:var(--text)}
-.mark{width:24px;height:24px;flex:none;border-radius:7px;background:var(--p-orange-500)}
+.mark{display:block;width:32px;height:32px;flex:none}
 .icon{flex:none}.card{max-width:440px;margin:0 auto;padding:var(--p-space-8);background:var(--panel-bg);border:1px solid var(--panel-border);border-radius:var(--panel-radius)}
 .card .brand{margin-bottom:var(--p-space-8)}.shell{max-width:1200px;margin:auto}.topbar{display:flex;align-items:center;justify-content:space-between;gap:var(--p-space-4);margin-bottom:var(--p-space-6)}
 .workspace{min-height:100dvh;display:grid;grid-template-columns:232px minmax(0,1fr)}

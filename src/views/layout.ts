@@ -1,6 +1,7 @@
 /** 公共页面文档与账号工作台壳；URL是上下文SSOT，视图不读数据库或调用CF。 */
 import { name as APP_NAME } from '../../package.json'
 import { escapeHtml } from './html'
+import { brandMark, FAVICON_PATH } from './brand'
 import { icon } from './components'
 import { buildNavigation, buildNavigationGroups, type NavigationItem } from './navigation'
 import type { AccountOption } from '../services/cache-types'
@@ -23,11 +24,11 @@ export function pageDocument(title: string, body: string, bodyClass = '', docume
   return `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark"><meta name="robots" content="noindex,nofollow">
-<title>${escapeHtml(documentTitle ?? `${title} · ${APP_NAME}`)}</title><link rel="stylesheet" href="/assets/app.css"><script src="/assets/app.js" defer></script>
+<title>${escapeHtml(documentTitle ?? `${title} · ${APP_NAME}`)}</title><link rel="icon" type="image/svg+xml" href="${FAVICON_PATH}"><link rel="stylesheet" href="/assets/app.css"><script src="/assets/app.js" defer></script>
 </head><body${bodyClass ? ` class="${escapeHtml(bodyClass)}"` : ''}>${body}</body></html>`
 }
 export function publicPage(title: string, content: string): string {
-  return pageDocument(title, `<main class="card"><div class="brand"><span class="mark" aria-hidden="true"></span><span class="brand-name">${escapeHtml(APP_NAME)}</span></div>${content}</main>`, 'public-page')
+  return pageDocument(title, `<main class="card"><div class="brand">${brandMark()}<span class="brand-name">${escapeHtml(APP_NAME)}</span></div>${content}</main>`, 'public-page')
 }
 export function workspacePage(options: { context: WorkspaceContext; title: string; breadcrumbs: Breadcrumb[]; content: string;
   activePath?: string; lede?: string; noticeHtml?: string; actionsHtml?: string; documentTitle?: string }): string {
@@ -41,7 +42,7 @@ export function workspacePage(options: { context: WorkspaceContext; title: strin
     : `<a href="${escapeHtml(localHref(crumb.href))}">${escapeHtml(crumb.label)}</a>`}</li>`).join('')
   return pageDocument(title, `<a class="skip-link" href="#main-content">跳到正文</a><div class="workspace">
 <details class="workspace-sidebar" open><summary>导航菜单</summary><div class="sidebar-content">
-<a class="brand" href="/dashboard"><span class="mark" aria-hidden="true"></span><span class="brand-name">${escapeHtml(APP_NAME)}</span></a>
+<a class="brand" href="/dashboard">${brandMark()}<span class="brand-name">${escapeHtml(APP_NAME)}</span></a>
 <p class="sidebar-caption">账号工作台</p><nav aria-label="主导航">${nav}</nav><p class="sidebar-foot">实时资源 · 安全操作</p></div></details>
 <div class="workspace-main"><header class="workspace-topbar">
 <form id="account-context" method="get" action="${escapeHtml(resourceUrl(activePath, {}))}"><label for="context-account">当前账号</label>

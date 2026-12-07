@@ -89,7 +89,7 @@ describe('原生表单与操作目标契约', () => {
   it('删除TXT目标按原文本显示且转义，不把内容变成HTML', () => {
     const html = dnsDeletePage(context, account, zone, record({ type: 'TXT', content: '<img src=x onerror=alert(1)>\n  value  ', priority: null }))
     expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;\n  value  ')
-    expect(html).not.toContain('<img')
+    expect(html).not.toContain('<img src=x onerror=alert(1)>')
     expect(html).not.toContain('<dt>MX优先级</dt>')
   })
 })
