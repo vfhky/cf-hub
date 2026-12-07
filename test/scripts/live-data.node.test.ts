@@ -15,6 +15,8 @@ class Element {
   textContent = ''
   listeners: Record<string, ((event: { preventDefault(): void }) => void)[]> = {}
   children: Record<string, Element> = {}
+  attributes: Record<string, string> = {}
+  setAttribute(name: string, value: string) { this.attributes[name] = value }
   querySelector(selector: string) { return this.children[selector] ?? null }
   addEventListener(type: string, listener: (event: { preventDefault(): void }) => void) { (this.listeners[type] ??= []).push(listener) }
   emit(type: string) { this.listeners[type]?.forEach(listener => listener({ preventDefault() {} })) }
@@ -28,7 +30,11 @@ function scriptHarness(source: string, accountIds: readonly string[]) {
   })
   const total = new Element(); total.dataset.liveAccountTotal = '9'
   for (const resource of ['zones', 'workers', 'dns']) {
-    const value = new Element(); value.textContent = '未查询'; total.children[`[data-live-total="${resource}"]`] = value
+    const value = new Element()
+    const number = new Element(); number.textContent = '未查询'
+    value.children['[data-live-total-number]'] = number
+    value.children['[data-live-total-meta]'] = new Element()
+    total.children[`[data-live-total="${resource}"]`] = value
   }
   const select = new Element(), events = new Element()
   const pending: { url: string; resolve(value: unknown): void; settled: boolean }[] = []
@@ -55,8 +61,10 @@ function scriptHarness(source: string, accountIds: readonly string[]) {
     resolve(url: string, body: unknown) { const request = pending.find(value => value.url === url && !value.settled); expect(request, url).toBeDefined(); request!.resolve(body) },
     urls: () => pending.filter(value => !value.settled).map(value => value.url), active: () => active, peak: () => peak,
     text(id: string) { return Object.values(blocks.find(block => block.dataset.liveAccount === id)!.children).map(child => child.textContent).join(' ') },
-    total(resource: string) { return total.children[`[data-live-total="${resource}"]`]!.textContent },
-    totals() { return Object.values(total.children).map(child => child.textContent).join(' ') },
+    total(resource: string) { return Object.values(total.children[`[data-live-total="${resource}"]`]!.children).map(child => child.textContent).join(' ').trim() },
+    totalNumber(resource: string) { return total.children[`[data-live-total="${resource}"]`]!.children['[data-live-total-number]']!.textContent },
+    label(id: string, resource: string) { return blocks.find(block => block.dataset.liveAccount === id)!.children[`[data-live-value="${resource}"]`]!.attributes['aria-label'] },
+    totals() { return Object.values(total.children).flatMap(child => Object.values(child.children).map(value => value.textContent)).join(' ') },
   }
 }
 async function flush() { for (let i = 0; i < 30; i++) await Promise.resolve() }
@@ -67,6 +75,17 @@ const page = (ids: string[], nextPage: number | null = null, total: number | nul
 async function ready() {
   const h = scriptHarness(await script(), ['a']); h.resolve('/accounts/a/summary', summary('a')); await flush(); h.startCount('a'); await flush(); return h
 }
+describe('动态统计的信息分层', () => {
+  it('数字与未完成说明分别更新，不在大字区域填入整段文案；可见cell不重复账号而可访问名称保留上下文', async () => {
+    const h = scriptHarness(await script(), ['a'])
+    h.resolve('/accounts/a/summary', summary('a')); await flush()
+    expect(h.totalNumber('zones')).toBe('2')
+    expect(h.total('zones')).toContain('已知小计 · 未完成账号：8')
+    expect(h.text('a')).not.toContain('账号A')
+    expect(h.label('a', 'zones')).toContain('账号A · Zone：2')
+    h.leave()
+  })
+})
 describe('页面内动态北京时间显示', () => {
   it.each([false, true])('minify=%s的真实生成脚本将成功和失败查询时间转换为北京时间', async minify => {
     const h = scriptHarness(await script(minify), ['a'])
@@ -135,7 +154,7 @@ describe('页面内共享读取池与过期结果隔离', () => {
     const h = scriptHarness(await script(), ['a'])
     h.resolve('/accounts/a/summary', { accountId: 'a', zones: ok(7), workers: fail() }); await flush()
     expect(h.text('a')).toContain('Zone：7'); expect(h.text('a')).toContain('Workers：数量未知')
-    expect(h.totals()).toContain('已知小计：7'); expect(h.totals()).not.toContain('完整总数')
+    expect(h.totalNumber('zones')).toBe('7'); expect(h.totals()).not.toContain('完整总数')
     h.leave()
   })
 })

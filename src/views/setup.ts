@@ -13,6 +13,7 @@
 
 import { escapeHtml } from './html'
 import { publicPage } from './layout'
+import { MIN_ADMIN_PASSWORD_LENGTH } from '../config'
 
 export interface SetupPageOptions {
   /** 错误提示（固定串，由路由决定，不含用户输入）；无错则不渲染。 */
@@ -37,11 +38,12 @@ ${errorBlock}
 </div>
 <div class="field">
 <label for="password">密码</label>
-<input id="password" name="password" type="password" autocomplete="new-password" required>
+<input id="password" name="password" type="password" autocomplete="new-password" minlength="${MIN_ADMIN_PASSWORD_LENGTH}" aria-describedby="password-hint" required>
 </div>
+<p id="password-hint" class="hint">密码至少 ${MIN_ADMIN_PASSWORD_LENGTH} 个字符，建议使用密码管理器生成并保存。</p>
 <div class="field">
 <label for="password_confirm">确认密码</label>
-<input id="password_confirm" name="password_confirm" type="password" autocomplete="new-password" required>
+<input id="password_confirm" name="password_confirm" type="password" autocomplete="new-password" minlength="${MIN_ADMIN_PASSWORD_LENGTH}" aria-describedby="password-hint" required>
 </div>
 <button class="btn btn-primary" type="submit">创建管理员</button>
 </form>

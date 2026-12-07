@@ -10,7 +10,7 @@ import type { CfZone } from '../../integrations/cf/resources'
 import type { LivePage } from '../../integrations/cf/pagination'
 import type { LiveResult } from '../../services/live-read'
 import type { DnsCount } from './queries'
-import { DNS_WRITABLE_TYPES, dnsReadonlyReason, type DnsRecord } from './schema'
+import { DNS_WRITABLE_TYPES, DNS_TTL_RANGE, DNS_PRIORITY_RANGE, dnsReadonlyReason, dnsProxyAllowed, type DnsRecord } from './schema'
 import { dnsManifest } from './manifest'
 
 export type DnsFormValues = Partial<Record<'type' | 'name' | 'content' | 'ttl' | 'priority' | 'proxied', string>>
@@ -67,22 +67,28 @@ export function dnsFormPage(context: WorkspaceContext, account: AccountRow, zone
   const body = reason ? `<p>${escapeHtml(reason)}</p>` : `${typePicker}<form method="post" action="${escapeHtml(dnsUrl(context, zone.id, current ? `/${encodeURIComponent(current.id)}/update` : ''))}" data-mutation>
     ${hiddenTarget(context, zone)}${confirmationField(context.confirmToken)}${current ? recordIdentity(current) : ''}<input type="hidden" name="type" value="${escapeHtml(type)}"><p>类型：${escapeHtml(type)}${current ? '（编辑时不可转换）' : ''}</p>
     <div class="form-grid">${field('记录名称', 'name', fields.name ?? '', 'text', true)}<div class="field"><label for="content">内容</label><textarea id="content" name="content"${type === 'TXT' ? '' : ' required'}>${escapeHtml(fields.content ?? '')}</textarea></div>
-    ${field('TTL：1为Auto', 'ttl', fields.ttl ?? '1', 'number', true)}${type === 'MX' ? field('MX优先级（0–65535）', 'priority', fields.priority ?? '10', 'number', true) : ''}
-    ${['A', 'AAAA', 'CNAME'].includes(type) && (!current || current.proxiable === true) ? `<div class="field"><label><input type="checkbox" name="proxied" value="on"${['on', 'true', '1'].includes(fields.proxied ?? '') ? ' checked' : ''}>开启代理（TTL使用Auto）</label></div>` : ''}</div>
+    ${field('TTL：1为Auto', 'ttl', fields.ttl ?? '1', 'number', true, DNS_TTL_RANGE)}${type === 'MX' ? field('MX优先级（0–65535）', 'priority', fields.priority ?? '10', 'number', true, DNS_PRIORITY_RANGE) : ''}
+    ${dnsProxyAllowed(type, current) ? `<div class="field"><label><input type="checkbox" name="proxied" value="on"${['on', 'true', '1'].includes(fields.proxied ?? '') ? ' checked' : ''}>开启代理（TTL使用Auto）</label></div>` : type === 'CNAME' && current?.proxiable === true ? '<p class="hint">CNAME 扁平化已开启，不能同时开启代理；其他字段仍可编辑。</p>' : ''}</div>
     <p class="hint">@为根域名；非当前Zone后缀且不带结尾点的名称按相对名称补后缀。普通Zone TTL最低60秒，30–59秒需套餐支持，CF作最终校验。TXT保持原文本。高级字段以实时读取为准并按白名单保留。</p>
     <button class="btn btn-accent" type="submit">${current ? '确认保存' : '确认创建'}</button></form>`
   return workspacePage({ context, title, activePath: dnsManifest.prefix, breadcrumbs: [...breadcrumbs(account, zone), { label: title }], noticeHtml,
     content: panel(title, `<div class="panel-body">${body}<a class="btn" href="${escapeHtml(dnsUrl(context, zone.id))}">返回记录列表</a></div>`) })
 }
+function recordDetails(record: DnsRecord): string {
+  return `<dl><dt>记录ID</dt><dd>${escapeHtml(record.id)}</dd><dt>类型</dt><dd>${escapeHtml(record.type)}</dd><dt>名称</dt><dd>${escapeHtml(record.name)}</dd>
+    <dt>内容</dt><dd>${escapeHtml(record.content ?? '未返回')}</dd><dt>TTL</dt><dd>${record.ttl === 1 ? 'Auto' : `${record.ttl} 秒`}</dd>
+    <dt>代理</dt><dd>${record.proxied === null ? '未知' : record.proxied ? '已代理' : 'DNS-only'}</dd>${record.type === 'MX' ? `<dt>MX优先级</dt><dd>${record.priority ?? '未知'}</dd>` : ''}</dl>`
+}
 export function dnsDetailPage(context: WorkspaceContext, account: AccountRow, zone: CfZone, record: DnsRecord, noticeHtml?: string): string {
   return workspacePage({ context, title: record.name, activePath: dnsManifest.prefix, breadcrumbs: [...breadcrumbs(account, zone), { label: record.type }], noticeHtml,
-    content: panel('记录详情', `<div class="panel-body"><dl><dt>记录ID</dt><dd>${escapeHtml(record.id)}</dd><dt>类型</dt><dd>${escapeHtml(record.type)}</dd><dt>内容</dt><dd>${escapeHtml(record.content ?? '未返回')}</dd><dt>TTL</dt><dd>${record.ttl === 1 ? 'Auto' : record.ttl}</dd></dl>
+    content: panel('记录详情', `<div class="panel-body">${recordDetails(record)}
       ${recordActions(context, zone.id, record)}<details><summary>结构化数据及元信息</summary><pre>${escapeHtml(JSON.stringify(record.raw, null, 2))}</pre></details></div>`) })
 }
 export function dnsDeletePage(context: WorkspaceContext, account: AccountRow, zone: CfZone, record: DnsRecord, noticeHtml?: string): string {
   const reason = dnsReadonlyReason(record)
   return workspacePage({ context, title: '删除DNS记录', activePath: dnsManifest.prefix, breadcrumbs: [...breadcrumbs(account, zone), { label: '删除确认' }], noticeHtml,
     content: panel('确认删除', `<div class="panel-body"><p>账号：${escapeHtml(account.name)}；域名：${escapeHtml(zone.name)}；记录：${escapeHtml(record.type)} ${escapeHtml(record.name)}（${escapeHtml(record.id)}）。删除不可撤销，可能影响解析或验证。</p>
+      ${recordDetails(record)}
       ${reason ? `<p>${escapeHtml(reason)}</p>` : `<form method="post" action="${escapeHtml(dnsUrl(context, zone.id, `/${encodeURIComponent(record.id)}/delete`))}" data-mutation>${hiddenTarget(context, zone)}${confirmationField(context.confirmToken)}${recordIdentity(record)}<button class="btn btn-danger" type="submit">确认删除此记录</button></form>`}
       <a class="btn" href="${escapeHtml(dnsUrl(context, zone.id, `/${encodeURIComponent(record.id)}`))}">取消</a></div>`) })
 }

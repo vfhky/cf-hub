@@ -1,6 +1,6 @@
 /** Workers SSR只展示本次官方结果和最近写入证据；不增加绑定编辑。 */
 import { workspacePage, resourceUrl, type WorkspaceContext } from '../../views/layout'
-import { panel, statusBadge, field, emptyState, livePagination, liveReadNote, confirmationField, accountSelectionPrompt } from '../../views/components'
+import { panel, statusBadge, field, emptyState, livePagination, liveReadNote, confirmationField, accountSelectionPrompt, deleteConfirmation } from '../../views/components'
 import { escapeHtml } from '../../views/html'
 import { moduleOperationNote } from '../../views/operation-note'
 import { workersDomainManifest } from './manifest'
@@ -31,9 +31,9 @@ export function workerDomainListPage(context: WorkspaceContext, accounts: Accoun
   const page = result?.status === 'ok' ? result.data : undefined, account = accounts.find(row => row.id === context.accountId)
   const rows = page?.items.map(domain => `<tr><td data-label="账号">${escapeHtml(account?.name ?? context.accountId!)}</td><td data-label="域名">${escapeHtml(domain.name)}</td><td data-label="Worker">${escapeHtml(domain.workerName)}</td>
     <td data-label="Zone">${escapeHtml(domain.zoneName ?? '未返回')}</td><td data-label="状态">${statusBadge(domain.status)}</td>
-    <td data-label="操作"><form method="post" action="${escapeHtml(resourceUrl(`${workersDomainManifest.prefix}/${encodeURIComponent(domain.name)}/delete`, context))}" data-mutation>
+    <td data-label="操作">${deleteConfirmation(`将解除域名绑定 ${domain.name} → ${domain.workerName}，该域名将无法继续通过此绑定访问 Worker；不会删除 Worker 服务。`, `<form method="post" action="${escapeHtml(resourceUrl(`${workersDomainManifest.prefix}/${encodeURIComponent(domain.name)}/delete`, context))}" data-mutation>
       <input type="hidden" name="account" value="${escapeHtml(context.accountId!)}"><input type="hidden" name="domain_id" value="${escapeHtml(domain.id)}">${confirmationField(context.confirmToken)}
-      <button class="btn btn-sm btn-danger" type="submit">删除</button></form></td></tr>`).join('') ?? ''
+      <button class="btn btn-sm btn-danger" type="submit">确认删除</button></form>`)}</td></tr>`).join('') ?? ''
   return workspacePage({ context, title: 'Workers 自定义域', activePath: workersDomainManifest.prefix, breadcrumbs: [{ label: 'Workers 自定义域' }], noticeHtml,
     actionsHtml: `<a class="btn btn-accent" href="${escapeHtml(resourceUrl(`${workersDomainManifest.prefix}/new`, context))}">新建自定义域</a>`,
     content: result === undefined ? accountSelectionPrompt() : liveReadNote(result) + (page === undefined

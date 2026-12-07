@@ -19,6 +19,6 @@ export function overviewPage(context: WorkspaceContext, page: Page<AccountRow>, 
     : `<div class="table-wrap"><table class="resource-table"><thead><tr><th>账号</th><th>Zone</th><th>Workers</th><th>DNS</th><th>历史记录</th><th>工作台</th></tr></thead><tbody>${rows}</tbody></table></div>`, '本地账号')
   return workspacePage({ context, title: '资源总览', activePath: '/dashboard', breadcrumbs: [{ label: '总览' }],
     lede: '先展示本地账号；资源数量尚未查询，历史记录不代表当前权限或完整可见范围。',
-    content: `<dl class="stats" data-live-totals data-live-account-total="${totals.accounts}">${stats.map(([label, value], i) => `<div class="stat"><dt>${escapeHtml(label)}</dt><dd${i === 0 ? '' : ` data-live-total="${['zones', 'workers', 'dns'][i - 1]}" aria-live="polite"`}>${value}</dd></div>`).join('')}</dl>${accounts}${pagination(page, number => resourceUrl('/dashboard', context, { page: String(number) }))}`,
+    content: `<dl class="stats" data-live-totals data-live-account-total="${totals.accounts}">${stats.map(([label, value], i) => `<div class="stat"><dt>${escapeHtml(label)}</dt><dd${i === 0 ? '' : ` data-live-total="${['zones', 'workers', 'dns'][i - 1]}" aria-live="polite" aria-atomic="true"`}><span class="stat-value"${i === 0 ? '' : ' data-live-total-number'}>${value}</span>${i === 0 ? '<span class="stat-meta">本地账号</span>' : '<span class="stat-meta" data-live-total-meta>按需实时查询</span>'}</dd></div>`).join('')}</dl>${accounts}${pagination(page, number => resourceUrl('/dashboard', context, { page: String(number) }))}`,
   })
 }

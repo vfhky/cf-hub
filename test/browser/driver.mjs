@@ -10,6 +10,7 @@ import { assertAcceptanceAction, assertLocalAcceptanceOrigin, createAcceptanceOu
 import { FIXTURE_ACCOUNTS } from './fixtures.mjs'
 import { openAcceptanceBrowser, waitFor } from './cdp.mjs'
 import { textContrast, browserZoom, pressKey } from './accessibility.mjs'
+import { auditUiLayout } from './ui-layout.mjs'
 import { loadReadonlyAccounts, withReadonlyToken, runReadonlyWorkspace } from './readonly.mjs'
 
 async function contracts() {
@@ -68,6 +69,7 @@ export async function launchAcceptance(options) {
     stage = 'setup'
     const password = randomBytes(48).toString('base64url')
     await browser.navigate('/setup')
+    check('setup_native_password_length_hint', await browser.evaluate(`['password','password_confirm'].every(name=>{const input=document.querySelector('[name="'+name+'"]');return input.minLength===32&&input.getAttribute('aria-describedby')==='password-hint'})&&document.querySelector('#password-hint').textContent.includes('32')`))
     await browser.submit('form[action="/setup"]', { username: 'acceptance-admin', password, password_confirm: password })
     check('setup_redirect_login', await browser.evaluate(`location.pathname==='/login'`))
     await browser.submit('form[action="/login"]', { username: 'acceptance-admin', password })
@@ -273,11 +275,14 @@ export async function launchAcceptance(options) {
     await browser.submit('form.filters', { q: 'no-matching-worker' })
     check('workers_selected_account_native_search_empty', await resourceRows() === 0 && (await text()).includes('还没有匹配的自定义域'))
     await browser.navigate(`/worker-domains?account=${a}`)
+    check('workers_delete_initially_hidden', await browser.evaluate(`!document.querySelector('main .delete-confirm').open&&!document.querySelector('main .delete-confirm button[type="submit"]').checkVisibility()`))
+    await browser.click('main .delete-confirm summary')
     const beforeWrongDomain = trace.length
     await browser.evaluate(`document.querySelector('form[action*="/delete"] [name="domain_id"]').value='wrong-id'`)
     await browser.submit(`form[action*="/delete"]`)
     check('workers_wrong_id_no_business_delete', trace.length === beforeWrongDomain + 1 && trace.at(-1).method === 'GET' && outbound.fixture.state.domains.get('cf-a').length === 1)
     await browser.navigate(`/worker-domains?account=${a}`)
+    await browser.click('main .delete-confirm summary')
     await browser.submit(`form[action*="/delete"]`)
     check('workers_deleted_official', outbound.fixture.state.domains.get('cf-a').length === 0)
     await db.prepare("INSERT INTO audit (ts, action, result) VALUES ('2026-12-07T14:00:00.916Z', 'fixture.time_display', 'ok')").run()
@@ -302,10 +307,14 @@ export async function launchAcceptance(options) {
     for (const event of ['Network.loadingFinished', 'Network.loadingFailed']) browser.on(event, params => pendingReads.delete(params.requestId))
     await browser.navigate(`/dashboard?account=${a}`)
     await waitFor(() => browser.evaluate(`document.querySelector('[data-live-value="zones"]').textContent.includes('55')`))
+    const summaryAx = await browser.call('Accessibility.getFullAXTree')
+    check('dynamic_summary_accessible_account_context', summaryAx.nodes.some(node => !node.ignored && node.role?.value === 'status' && node.name?.value.startsWith('账号 A（虚构） · Zone：55')))
     check('dns_initial_unqueried_after_summary', await browser.evaluate(`document.querySelector('[data-live-value="dns"]').textContent==='未查询'`))
     check('dynamic_summary_shanghai_time_foreign_timezone', await browser.evaluate(`['zones','workers'].every(resource=>document.querySelector('[data-live-value="'+resource+'"]').textContent.match(/查询时间：\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$/)!==null)`))
     await browser.click('[data-live-count]')
     await waitFor(() => browser.evaluate(`document.querySelector('[data-live-value="dns"]').textContent.includes('完整总数：58')`))
+    const countAx = await browser.call('Accessibility.getFullAXTree')
+    check('dynamic_dns_accessible_account_context', countAx.nodes.some(node => !node.ignored && node.role?.value === 'status' && node.name?.value.startsWith('账号 A（虚构） · DNS记录 · 完整总数：58')))
     check('dns_count_full_scope_55_zones', await browser.evaluate(`document.querySelector('[data-live-value="dns"]').textContent.includes('55/55')`))
     check('dynamic_dns_range_shanghai_time_foreign_timezone', await browser.evaluate(`document.querySelector('[data-live-value="dns"]').textContent.match(/时间范围：\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2} — \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$/)!==null`))
     await browser.evaluate(`document.querySelector('[data-live-value="dns"]').scrollIntoView({ block: 'center' })`)
@@ -329,6 +338,8 @@ export async function launchAcceptance(options) {
     check('dns_count_account_switch_cancels_stale_render', await browser.evaluate(`!!document.querySelector('[data-live-account="${b}"]')&&!document.querySelector('[data-live-account="${a}"]')&&document.querySelector('[data-live-value="dns"]').textContent==='未查询'`))
     await noResourceCache()
     await browser.call('Emulation.setTimezoneOverride', { timezoneId: '' })
+    stage = 'ui_layout_audit'
+    await auditUiLayout({ browser, root, check, a, dnsPath })
     stage = 'visual_accessibility'
     await browser.navigate(dnsPath())
     for (const width of [375, 768, 1440]) {
@@ -383,6 +394,10 @@ export async function launchAcceptance(options) {
     await waitFor(() => browser.evaluate(`window.__acceptanceViolations.includes('script-src-elem')`))
     check('csp_inline_script_blocked', await browser.evaluate(`!window.__forbiddenInline&&window.__acceptanceViolations.includes('script-src-elem')`))
     await browser.call('Emulation.setScriptExecutionDisabled', { value: true })
+    await browser.navigate('/accounts')
+    check('no_js_account_delete_confirmation_hidden', await browser.evaluate(`!document.querySelector('main .delete-confirm').open&&!document.querySelector('main .delete-confirm button[type="submit"]').checkVisibility()`))
+    await browser.click('main .delete-confirm summary')
+    check('no_js_account_delete_confirmation_opens', await browser.evaluate(`document.querySelector('main .delete-confirm').open&&document.querySelector('main .delete-confirm button[type="submit"]').checkVisibility()`))
     await browser.navigate('/audit?action=fixture.time_display')
     check('no_js_audit_shanghai_time_display', await browser.evaluate(`document.querySelector('tbody td').textContent==='2026-12-07 22:00:00'&&document.querySelector('thead th').textContent==='时间'`))
     await browser.evaluate(`document.querySelector('tbody td').scrollIntoView({ block: 'center' })`)
@@ -401,7 +416,7 @@ export async function launchAcceptance(options) {
     await browser.navigate(`/accounts/${a}/summary`)
     check('no_js_account_summary_get', (await text()).includes('55') && (await text()).includes('DNS尚未统计'))
     check('no_js_account_statistics_title', await browser.evaluate(`document.querySelector('h1').textContent==='账号资源统计'`))
-    check('no_js_summary_shanghai_query_time', await browser.evaluate(`Array.from(document.querySelectorAll('main .panel > p.hint,main .panel > p.error')).every(note=>note.textContent.match(/查询时间：\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$/)!==null)&&document.querySelectorAll('main .panel > p.hint,main .panel > p.error').length===2`))
+    check('no_js_summary_shanghai_query_time', await browser.evaluate(`Array.from(document.querySelectorAll('main .panel .panel-body > p.hint,main .panel .panel-body > p.error')).every(note=>note.textContent.match(/查询时间：\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$/)!==null)&&document.querySelectorAll('main .panel .panel-body > p.hint,main .panel .panel-body > p.error').length===2`))
     await browser.screenshot(join(root, 'fixture-statistics.png'))
     const statisticsLink = 'main .panel a[href^="/zones?"]'
     check('no_js_statistics_link_account_scoped', await browser.evaluate(`new URL(document.querySelector(${JSON.stringify(statisticsLink)}).href).searchParams.get('account')===${JSON.stringify(a)}`))

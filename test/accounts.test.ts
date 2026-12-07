@@ -103,7 +103,7 @@ describe('会话绑定确认与真实表单', () => {
     const id = (await accountRows())[0]!.id
     const page = await SELF.fetch(`https://x${path}`, { headers: { cookie } })
     const html = await page.text()
-    const form = new RegExp(`<form method="post" action="/accounts/${encodeURIComponent(id)}/delete">([\\s\\S]*?)</form>`).exec(html)?.[1] ?? ''
+    const form = new RegExp(`<form method="post" action="/accounts/${encodeURIComponent(id)}/delete"[^>]*>([\\s\\S]*?)</form>`).exec(html)?.[1] ?? ''
     expect(form).not.toBe('')
     const fields = new URLSearchParams()
     for (const input of form.matchAll(/<input[^>]*name="([^"]+)"[^>]*value="([^"]*)"[^>]*>/g)) fields.append(input[1]!, input[2]!)

@@ -17,7 +17,10 @@ export function liveDataScript(concurrency: number): string {
       && Number.isFinite(Date.parse(result.queriedAt)) && ['ok', 'error'].includes(result.status);
     function text(block, resource, value) {
       const target = block.querySelector('[data-live-value="' + resource + '"]');
-      if (target) target.textContent = (block.dataset.liveLabel || block.dataset.liveAccount) + ' · ' + value;
+      if (target) {
+        target.textContent = value;
+        target.setAttribute('aria-label', (block.dataset.liveLabel || block.dataset.liveAccount) + ' · ' + (resource === 'dns' ? 'DNS记录 · ' : '') + value);
+      }
     }
     function aggregate() {
       if (!totals) return;
@@ -35,7 +38,10 @@ export function liveDataScript(concurrency: number): string {
           }
         });
         const target = totals.querySelector('[data-live-total="' + resource + '"]');
-        if (target) target.textContent = '已知小计：' + known + ' · 未完成账号：' + Math.max(0, denominator - verified);
+        if (target) {
+          target.querySelector('[data-live-total-number]').textContent = String(known);
+          target.querySelector('[data-live-total-meta]').textContent = '已知小计 · 未完成账号：' + Math.max(0, denominator - verified);
+        }
       }
     }
     function cancel() {
@@ -69,10 +75,10 @@ export function liveDataScript(concurrency: number): string {
     function countText(block, state) {
       state.complete = state.enumerationComplete && state.verifiedZones === state.enumeratedZones && state.unknownZones === 0;
       text(block, 'dns', (state.complete ? '完整总数：' : '已知小计：') + state.knownSubtotal
-        + ' · 已统计Zone：' + state.verifiedZones + '/' + state.enumeratedZones
+        + '\\n已统计Zone：' + state.verifiedZones + '/' + state.enumeratedZones
         + ' · 未知Zone：' + state.unknownZones + ' · 失败Zone：' + state.failedZones
         + (state.enumerationComplete ? '' : ' · 枚举未完成')
-        + ' · 时间范围：' + formatShanghaiTime(state.startedAt) + ' — ' + (state.finishedAt ? formatShanghaiTime(state.finishedAt) : '查询中'));
+        + '\\n时间范围：' + formatShanghaiTime(state.startedAt) + ' — ' + (state.finishedAt ? formatShanghaiTime(state.finishedAt) : '查询中'));
       aggregate();
     }
     async function count(block) {
@@ -138,7 +144,7 @@ export function liveDataScript(concurrency: number): string {
           const failure = validResult(result) && result.status === 'error' ? failureMessages[result.error && result.error.kind] : null;
           text(block, resource, label + '：' + (row[resource] === null ? '数量未知，请主动重查' : row[resource])
             + (typeof failure === 'string' ? ' · 读取失败：' + failure : '')
-            + (validResult(result) ? ' · 查询时间：' + formatShanghaiTime(result.queriedAt) : ''));
+            + (validResult(result) ? '\\n查询时间：' + formatShanghaiTime(result.queriedAt) : ''));
         }
         values.set(accountId, row); aggregate();
       }).catch(() => {

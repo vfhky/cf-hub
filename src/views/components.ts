@@ -39,8 +39,12 @@ export function accountSelectionPrompt(): string {
 export function panel(title: string, content: string, meta = ''): string {
   return `<section class="panel"><div class="panel-head"><h2>${escapeHtml(title)}</h2><span class="meta">${escapeHtml(meta)}</span></div>${content}</section>`
 }
-export function field(label: string, name: string, value = '', type = 'text', required = false): string {
-  return `<div class="field"><label for="${escapeHtml(name)}">${escapeHtml(label)}</label><input id="${escapeHtml(name)}" name="${escapeHtml(name)}" type="${escapeHtml(type)}" value="${escapeHtml(value)}"${required ? ' required' : ''}></div>`
+export function field(label: string, name: string, value = '', type = 'text', required = false, range?: { min: number; max: number; step: number }): string {
+  return `<div class="field"><label for="${escapeHtml(name)}">${escapeHtml(label)}</label><input id="${escapeHtml(name)}" name="${escapeHtml(name)}" type="${escapeHtml(type)}" value="${escapeHtml(value)}"${required ? ' required' : ''}${range ? ` min="${range.min}" max="${range.max}" step="${range.step}"` : ''}></div>`
+}
+/** 原生展开提供防误触与影响说明；formHtml是调用方构造的可信表单，不替代服务端校验。 */
+export function deleteConfirmation(description: string, formHtml: string): string {
+  return `<details class="delete-confirm"><summary class="btn btn-sm btn-danger">删除</summary><div class="confirm-body"><p>${escapeHtml(description)}</p>${formHtml}</div></details>`
 }
 export function accountField(accounts: { id: string; name: string }[], accountId?: string): string {
   return `<div class="field"><label for="account">账号</label><select id="account" name="account" required><option value="">请选择账号</option>

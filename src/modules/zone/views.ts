@@ -17,7 +17,8 @@ export function zoneCreatePage(context: WorkspaceContext, values: { name?: strin
   return workspacePage({ context, title: '新建 Zone', activePath: zoneManifest.prefix,
     breadcrumbs: [{ label: '域名管理', href: resourceUrl(zoneManifest.prefix, context) }, { label: '新建 Zone' }],
     noticeHtml, content: panel('新建 Zone', `<div class="panel-body"><form method="post" action="${escapeHtml(resourceUrl(zoneManifest.prefix, context))}" data-mutation>
-      <div class="form-grid">${accountField(context.accounts, context.accountId)}${field('域名', 'name', values.name ?? '', 'text', true)}</div>
+      ${context.accountId ? `<input type="hidden" name="account" value="${escapeHtml(context.accountId)}"><p>当前账号：${escapeHtml(context.accounts.find(account => account.id === context.accountId)?.name ?? context.accountId)}；如需更换，请在顶部选择。</p>` : accountField(context.accounts)}
+      <div class="form-grid">${field('域名', 'name', values.name ?? '', 'text', true)}</div>
       ${confirmationField(context.confirmToken)}<button class="btn btn-accent" type="submit">创建</button></form>
       <p class="hint">创建后显示 Cloudflare 分配的 NS；激活由 Cloudflare 处理。</p></div>`),
   })

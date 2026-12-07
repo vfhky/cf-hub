@@ -5,7 +5,7 @@ import { panel, liveReadNote } from './components'
 import type { AccountLiveSummary } from '../services/live-summary'
 
 export function liveResourcePlaceholder(resource: 'zones' | 'workers' | 'dns'): string {
-  return `<span data-live-value="${resource}" aria-live="polite">未查询</span>`
+  return `<span data-live-value="${resource}" role="status" aria-live="polite" aria-atomic="true">未查询</span>`
 }
 export function liveAccountActions(accountId: string): string {
   return `<a class="btn btn-sm" href="/accounts/${encodeURIComponent(accountId)}/summary">查询账号统计</a>
@@ -13,7 +13,7 @@ export function liveAccountActions(accountId: string): string {
 }
 export function liveSummaryPage(context: WorkspaceContext, summary: AccountLiveSummary): string {
   const section = (label: string, result: AccountLiveSummary['zones'], actionHtml = '') => panel(label,
-    liveReadNote(result) + `<div class="panel-body"><p>${result.status === 'error' || result.data === null ? '数量未知' : `共 ${result.data} 个`}</p>${actionHtml}</div>`)
+    `<div class="panel-body">${liveReadNote(result)}<p>${result.status === 'error' || result.data === null ? '数量未知' : `共 ${result.data} 个`}</p>${actionHtml}</div>`)
   return workspacePage({ context, title: '账号资源统计', activePath: '/accounts',
     breadcrumbs: [{ label: '账号管理', href: '/accounts' }, { label: '资源统计' }],
     lede: '仅展示数量与查询状态，不展示资源明细；数量仅反映当前凭据可见范围，DNS尚未统计。',

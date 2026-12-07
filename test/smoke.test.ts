@@ -385,7 +385,7 @@ describe('冒烟：登录、实时资源与显式历史算法', () => {
     const body = await res.text()
 
     expect(body).toContain('资源总览')
-    expect(body).toMatch(/<dt>Zone<\/dt><dd[^>]*>未查询<\/dd>/)
+    expect(body).toMatch(/<dt>Zone<\/dt><dd[^>]*><span[^>]*data-live-total-number>未查询<\/span>/)
     expect(body).toContain('Workers 自定义域')
     expect(body).not.toContain('dash-zone.example.com')
     expect(body).not.toContain('新建自定义域')

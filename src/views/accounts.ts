@@ -16,7 +16,7 @@ import type { Page } from '../services/workspace'
 import type { AccountRow } from '../services/cache-types'
 import type { OperationState } from '../services/operation-state'
 import { accountOperationNote } from './operation-note'
-import { panel, statusBadge } from './components'
+import { panel, statusBadge, deleteConfirmation } from './components'
 import { CF_SCOPES } from '../integrations/cf/scopes'
 import { liveResourcePlaceholder, liveAccountActions } from './live-summary'
 
@@ -70,15 +70,15 @@ export function accountsPanel(
   const rows = accounts
     .map(
       (a) => `<tr>
-<td>${escapeHtml(a.name)}</td>
-<td>${escapeHtml(a.cfAccountId)}</td>
-<td class="muted">${escapeHtml(a.scopes ?? '权限未验证')}</td>
-<td>
+<td data-label="账号名">${escapeHtml(a.name)}</td>
+<td data-label="CF Account ID">${escapeHtml(a.cfAccountId)}</td>
+<td data-label="Token 权限" class="muted">${escapeHtml(a.scopes ?? '权限未验证')}</td>
+<td data-label="操作">
 <div class="cell-actions">
-<form method="post" action="/accounts/${encodeURIComponent(a.id)}/delete">
+${deleteConfirmation(`将移除 ${a.name}（${a.cfAccountId}）的本地凭据，之后无法通过本控制台管理该账号；不会删除 Cloudflare 远端账号或资源。`, `<form method="post" action="/accounts/${encodeURIComponent(a.id)}/delete" data-mutation>
 ${confirmToken === undefined ? '' : `<input type="hidden" name="confirm_token" value="${escapeHtml(confirmToken)}">`}
-<button class="btn btn-sm btn-danger" type="submit">删除</button>
-</form>
+<button class="btn btn-sm btn-danger" type="submit">确认删除</button>
+</form>`)}
 </div>
 </td>
 </tr>`,
@@ -89,7 +89,7 @@ ${confirmToken === undefined ? '' : `<input type="hidden" name="confirm_token" v
     accounts.length === 0
       ? '<div class="panel-body"><p class="hint">还没有账号。添加一个 Cloudflare 账号后即可管理它的 Zone 与自定义域。</p></div>'
       : `<div class="table-wrap">
-<table>
+<table class="resource-table">
 <thead>
 <tr><th>账号名</th><th>CF Account ID</th><th>Token 权限</th><th>操作</th></tr>
 </thead>

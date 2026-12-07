@@ -1,6 +1,8 @@
 /** DNS输入、响应与可写类型在模块内共享，不从表单推导写权限。 */
 export const DNS_WRITABLE_TYPES = ['A', 'AAAA', 'CNAME', 'MX', 'TXT'] as const
 export type DnsWritableType = typeof DNS_WRITABLE_TYPES[number]
+export const DNS_TTL_RANGE = { min: 1, max: 86400, step: 1 } as const
+export const DNS_PRIORITY_RANGE = { min: 0, max: 65535, step: 1 } as const
 export interface DnsRecord {
   id: string
   type: string
@@ -81,7 +83,7 @@ export function parseDnsRecord(value: unknown): DnsRecord {
     || typeof value.type !== 'string' || !/^[A-Z][A-Z0-9]*$/.test(value.type)
     || typeof value.name !== 'string' || !value.name.trim() || !integer(value.ttl, 1, Number.MAX_SAFE_INTEGER)
     || (value.content !== undefined && value.content !== null && typeof value.content !== 'string')
-    || (value.priority !== undefined && value.priority !== null && !integer(value.priority, 0, 65535))
+    || (value.priority !== undefined && value.priority !== null && !integer(value.priority, DNS_PRIORITY_RANGE.min, DNS_PRIORITY_RANGE.max))
     || ['proxied', 'proxiable', 'private_routing', 'locked'].some(key => value[key] !== undefined && value[key] !== null && typeof value[key] !== 'boolean')
     || ['settings', 'meta', 'data'].some(key => value[key] !== undefined && value[key] !== null && !object(value[key]))
     || (value.comment !== undefined && value.comment !== null && typeof value.comment !== 'string')
@@ -124,6 +126,10 @@ function field(form: FormData, key: string, fallback?: string): string {
   if (typeof value !== 'string') throw new DnsValidationError()
   return value
 }
+export function dnsProxyAllowed(type: string, current?: DnsRecord): boolean {
+  return PROXY_TYPES.includes(type) && (!current || (current.proxiable === true
+    && !(type === 'CNAME' && object(current.raw.settings) && current.raw.settings.flatten_cname === true)))
+}
 function inputFields(form: FormData, current?: DnsRecord): DnsInput {
   if (current && dnsReadonlyReason(current) !== null) throw new DnsValidationError()
   const type = field(form, 'type', current?.type)
@@ -137,17 +143,16 @@ function inputFields(form: FormData, current?: DnsRecord): DnsInput {
   const rawTtl = field(form, 'ttl')
   if (!/^\d+$/.test(rawTtl)) throw new DnsValidationError()
   const ttl = Number(rawTtl)
-  if (ttl !== 1 && !integer(ttl, 30, 86400)) throw new DnsValidationError()
+  if (ttl !== 1 && !integer(ttl, 30, DNS_TTL_RANGE.max)) throw new DnsValidationError()
   const rawProxy = field(form, 'proxied', '')
   if (!['', 'on', 'true', '1', 'false', '0', 'off'].includes(rawProxy)) throw new DnsValidationError()
   const proxied = ['on', 'true', '1'].includes(rawProxy)
-  if (proxied && (!PROXY_TYPES.includes(type) || (current && current.proxiable !== true)
-    || (type === 'CNAME' && current && object(current.raw.settings) && current.raw.settings.flatten_cname === true))) throw new DnsValidationError()
+  if (proxied && !dnsProxyAllowed(type, current)) throw new DnsValidationError()
   const input: DnsInput = { type, name, content, ttl: proxied ? 1 : ttl }
   if (PROXY_TYPES.includes(type)) input.proxied = proxied
   if (type === 'MX') {
     const rawPriority = field(form, 'priority')
-    if (!/^\d+$/.test(rawPriority) || !integer(Number(rawPriority), 0, 65535)) throw new DnsValidationError()
+    if (!/^\d+$/.test(rawPriority) || !integer(Number(rawPriority), DNS_PRIORITY_RANGE.min, DNS_PRIORITY_RANGE.max)) throw new DnsValidationError()
     input.priority = Number(rawPriority)
   }
   return input
