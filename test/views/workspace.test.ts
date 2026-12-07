@@ -74,6 +74,7 @@ describe('公共布局与导航SSOT', () => {
     const form = html.match(/<form[^>]*id="account-context"[\s\S]*?<\/form>/)?.[0]
     expect(form).toContain('method="get" action="/zones"')
     expect(form).toContain('name="account"')
+    expect(form).toContain('<button class="btn btn-sm" type="submit">切换</button>')
     expect(form).not.toMatch(/name="(?:zone|record|page|q|type)"/)
     expect(html.match(/<a[^>]*aria-current="page"[^>]*>/g)).toEqual(['<a href="/zones?account=a" aria-current="page">'])
     expect(resourceUrl('/zones', context, { q: 'a & b', page: '2' })).toBe('/zones?account=a&q=a+%26+b&page=2')

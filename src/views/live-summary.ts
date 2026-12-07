@@ -8,17 +8,16 @@ export function liveResourcePlaceholder(resource: 'zones' | 'workers' | 'dns'): 
   return `<span data-live-value="${resource}" aria-live="polite">未查询</span>`
 }
 export function liveAccountActions(accountId: string): string {
-  return `<a class="btn btn-sm" href="/accounts/${encodeURIComponent(accountId)}/summary">查询账号摘要</a>
+  return `<a class="btn btn-sm" href="/accounts/${encodeURIComponent(accountId)}/summary">查询账号统计</a>
     <button class="btn btn-sm" type="button" data-live-count>统计DNS</button>`
 }
 export function liveSummaryPage(context: WorkspaceContext, summary: AccountLiveSummary): string {
-  const section = (label: string, result: AccountLiveSummary['zones']) => panel(label,
-    liveReadNote(result) + `<div class="panel-body"><p>${result.status === 'error' || result.data === null ? '数量未知' : `共 ${result.data} 条`}</p></div>`)
-  return workspacePage({ context, title: '账号实时摘要', activePath: '/accounts',
-    breadcrumbs: [{ label: '账号管理', href: '/accounts' }, { label: '实时摘要' }],
-    lede: '各模块独立查询；数量仅反映当前凭据可见范围，DNS尚未统计。',
-    content: section('Zone', summary.zones) + section('Workers 自定义域', summary.workers)
-      + `<div class="cell-actions"><a class="btn" href="${escapeHtml(resourceUrl('/zones', context))}">管理域名及查询单域名DNS数量</a>
-      <a class="btn" href="/accounts/${encodeURIComponent(summary.accountId)}/summary">重新查询摘要</a></div>`,
+  const section = (label: string, result: AccountLiveSummary['zones'], actionHtml = '') => panel(label,
+    liveReadNote(result) + `<div class="panel-body"><p>${result.status === 'error' || result.data === null ? '数量未知' : `共 ${result.data} 个`}</p>${actionHtml}</div>`)
+  return workspacePage({ context, title: '账号资源统计', activePath: '/accounts',
+    breadcrumbs: [{ label: '账号管理', href: '/accounts' }, { label: '资源统计' }],
+    lede: '仅展示数量与查询状态，不展示资源明细；数量仅反映当前凭据可见范围，DNS尚未统计。',
+    content: section('Zone', summary.zones, `<a class="btn" href="${escapeHtml(resourceUrl('/zones', context))}">查看域名</a>`) + section('Workers 自定义域', summary.workers)
+      + `<div class="cell-actions"><a class="btn" href="/accounts/${encodeURIComponent(summary.accountId)}/summary">重新查询统计</a></div>`,
   })
 }

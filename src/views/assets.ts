@@ -26,7 +26,10 @@ export const APP_JS = `(() => {
       sidebar.open = false; sidebar.querySelector('summary').focus();
     }
   });
-  document.querySelectorAll('[data-account-switch]').forEach(select => select.addEventListener('change', () => select.form.requestSubmit()));
+  document.querySelectorAll('[data-account-switch]').forEach(select => {
+    select.addEventListener('change', () => select.form.requestSubmit());
+    select.form.querySelector('button[type="submit"]')?.remove();
+  });
   document.querySelectorAll('form[data-mutation]').forEach(form => form.addEventListener('submit', event => {
     if (form.dataset.submitting === 'true') { event.preventDefault(); return; }
     form.dataset.submitting = 'true';
